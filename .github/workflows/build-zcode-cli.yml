@@ -72,12 +72,9 @@ jobs:
         working-directory: zcode-src
         run: |
           set -euo pipefail
-          # 确保安装 darwin/x64 的可选原生包（与上游 pnpm-workspace.yaml 的 supportedArchitectures 一致），
-          # 这样在 Linux 构建机上也能收集到 macOS Intel 运行时。
+          # 上游 pnpm-workspace.yaml 的 supportedArchitectures 会同时安装 darwin/x64 原生可选包。
+          # hoisted 链接器下高并发安装偶发 ENOENT（bundle-require/esbuild 重命名竞态），失败清理后重试一次。
           pnpm install --frozen-lockfile \
-            --config.supported-architectures.os=current,darwin \
-            --config.supported-architectures.cpu=current,x64 \
-            --config.supported-architectures.libc=current,glibc \
             || { echo "install failed, retrying after cleanup"; rm -rf node_modules; pnpm install --frozen-lockfile; }
           echo "== 诊断：darwin 相关安装包 =="
           find node_modules -maxdepth 3 -type d -iname "*darwin*" | head -20 || true
@@ -121,16 +118,24 @@ jobs:
           done
 
           echo "== 校验 darwin-x64 原生运行时 =="
-          find dist/zcode/smoke/zcode -maxdepth 4 -type d -name "*darwin*x64*" | head -20
-          test -e "dist/zcode/smoke/zcode/node_modules/@mbears/opentui-core-darwin-x64" \
-            || { echo "missing opentui-core-darwin-x64"; exit 1; }
-          test -e "dist/zcode/smoke/zcode/node_modules/node-pty/prebuilds/darwin-x64/spawn-helper" \
-            || { echo "missing node-pty darwin-x64 spawn-helper"; exit 1; }
+          # 原生包可能位于 agent/node_modules 或根 node_modules（取决于 placeRuntimePackage），按名称搜索更可靠。
+          otui=$(find dist/zcode/smoke/zcode -maxdepth 5 -type d -name "opentui-core-darwin-x64" | head -1)
+          test -n "$otui" || { echo "missing opentui-core-darwin-x64"; exit 1; }
+          test -e "$otui/libopentui.dylib" || find "$otui" -maxdepth 1 -name "*.dylib" | grep -q . \
+            || { echo "missing opentui dylib in $otui"; exit 1; }
+          echo "ok: $otui"
+
+          sh=$(find dist/zcode/smoke/zcode -maxdepth 6 -type f -path "*/node-pty/prebuilds/darwin-x64/spawn-helper" | head -1)
+          test -n "$sh" || { echo "missing node-pty darwin-x64 spawn-helper"; exit 1; }
+          echo "ok: $sh"
+
+          koffi=$(find dist/zcode/smoke/zcode -maxdepth 8 -type f -path "*/koffi/build/koffi/darwin_x64/koffi.node" | head -1)
+          test -n "$koffi" || { echo "missing koffi darwin_x64"; exit 1; }
+          echo "ok: $koffi"
           echo "ok: darwin-x64 原生运行时存在"
 
           echo "== 校验 spawn-helper 可执行位 =="
-          test -x "dist/zcode/smoke/zcode/node_modules/node-pty/prebuilds/darwin-x64/spawn-helper" \
-            || { echo "spawn-helper 不可执行"; exit 1; }
+          test -x "$sh" || { echo "spawn-helper 不可执行"; exit 1; }
           echo "ok: spawn-helper 可执行"
 
           echo "== 校验入口脚本语法 =="
