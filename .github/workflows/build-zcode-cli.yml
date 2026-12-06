@@ -98,6 +98,8 @@ jobs:
           cat dist/zcode/latest.json
 
           ver=$(node -p "require('./dist/zcode/latest.json').version")
+          rm -rf dist/zcode/smoke
+          mkdir -p dist/zcode/smoke
           tar -xzf "dist/zcode/releases/${ver}/zcode-${ver}.tar.gz" -C dist/zcode/smoke
 
           echo "== 校验必需文件 =="
