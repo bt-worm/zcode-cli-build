@@ -12,7 +12,7 @@
 ```bash
 gh workflow run build-zcode-cli.yml --repo bt-worm/zcode-cli-build \
   -f upstream_ref=main \
-  -f dist_base_url=file://tmp/zcode/
+  -f dist_base_url=file:///tmp/zcode/
 ```
 
 也可在 GitHub 仓库 **Actions → Build ZCode CLI → Run workflow** 手动触发。
@@ -80,10 +80,10 @@ find upload -type f
 `build:zcode --base-url` 支持 `file://` 协议，`install.sh` 内部用 `curl` 读取，可直接从本地目录安装，适合内网/离线分发。当前 workflow 默认使用：
 
 ```bash
-pnpm build:zcode --base-url "file://tmp/zcode/"
+pnpm build:zcode --base-url "file:///tmp/zcode/"
 ```
 
-> 注意：标准 file URI 中路径以第三个斜杠开始，绝对路径应写作 `file:///tmp/zcode/`；`file://tmp/zcode/` 会被部分解析器把 `tmp` 当作主机名。若安装时 `curl` 报错，请改用 `file:///tmp/zcode/`。
+> 注意：标准 file URI 中路径以三个斜杠开始（`file:///` + 绝对路径），因此 `/tmp/zcode/` 应写作 `file:///tmp/zcode/`。若写成两个斜杠（`file://tmp/...`），部分解析器会把 `tmp` 当作主机名导致找不到文件。
 
 安装时同样指向该目录：
 
