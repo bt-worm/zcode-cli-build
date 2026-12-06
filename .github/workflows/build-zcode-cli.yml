@@ -72,10 +72,15 @@ jobs:
         working-directory: zcode-src
         run: |
           set -euo pipefail
-          # hoisted 链接器下高并发安装偶发 ENOENT（bundle-require/esbuild 重命名竞态）。
-          # 失败时清理 node_modules 后重试一次。
+          # 确保安装 darwin/x64 的可选原生包（与上游 pnpm-workspace.yaml 的 supportedArchitectures 一致），
+          # 这样在 Linux 构建机上也能收集到 macOS Intel 运行时。
           pnpm install --frozen-lockfile \
+            --config.supported-architectures.os=current,darwin \
+            --config.supported-architectures.cpu=current,x64 \
+            --config.supported-architectures.libc=current,glibc \
             || { echo "install failed, retrying after cleanup"; rm -rf node_modules; pnpm install --frozen-lockfile; }
+          echo "== 诊断：darwin 相关安装包 =="
+          find node_modules -maxdepth 3 -type d -iname "*darwin*" | head -20 || true
 
       - name: 构建 CLI 发行包
         working-directory: zcode-src
@@ -102,6 +107,10 @@ jobs:
           mkdir -p dist/zcode/smoke
           tar -xzf "dist/zcode/releases/${ver}/zcode-${ver}.tar.gz" -C dist/zcode/smoke
 
+          echo "== 诊断：tar 内 darwin 相关路径 =="
+          tar -tzf "dist/zcode/releases/${ver}/zcode-${ver}.tar.gz" \
+            | grep -iE "darwin|opentui|lydell|spawn-helper|\.node$" | head -80 || true
+
           echo "== 校验必需文件 =="
           for f in \
             "dist/zcode/smoke/zcode/bin/zcode.mjs" \
@@ -112,6 +121,7 @@ jobs:
           done
 
           echo "== 校验 darwin-x64 原生运行时 =="
+          find dist/zcode/smoke/zcode -maxdepth 4 -type d -name "*darwin*x64*" | head -20
           test -e "dist/zcode/smoke/zcode/node_modules/@mbears/opentui-core-darwin-x64" \
             || { echo "missing opentui-core-darwin-x64"; exit 1; }
           test -e "dist/zcode/smoke/zcode/node_modules/node-pty/prebuilds/darwin-x64/spawn-helper" \
