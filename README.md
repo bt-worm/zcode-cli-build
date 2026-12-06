@@ -17,6 +17,29 @@ gh workflow run build-zcode-cli.yml --repo bt-worm/zcode-cli-build \
 
 也可在 GitHub 仓库 **Actions → Build ZCode CLI → Run workflow** 手动触发。
 
+建议把 `upstream_ref` 锁定到具体 tag（如 `v4.0.0`），保证补丁可干净应用、构建可重复：
+
+```bash
+gh workflow run build-zcode-cli.yml --repo bt-worm/zcode-cli-build \
+  -f upstream_ref=v4.0.0 \
+  -f dist_base_url=file:///tmp/zcode/
+```
+
+### 上游补丁
+
+| 补丁 | 上游问题 | 作用 |
+|---|---|---|
+| `patches/zcode-4.0.0-standalone-web-1161.patch` | [zai-org/feedback#1161](https://github.com/zai-org/feedback/issues/1161) 问题一 | 自托管 `zcode --web` 下 Web 端无法新建项目、无法发消息 |
+
+构建流程在克隆上游后、安装依赖前执行 `git apply --check` + `git apply`。**若上游结构变化导致补丁不再适用，构建会直接失败**，不会静默产出未打补丁的包。上游修复该问题后应删除此补丁与对应 workflow 步骤。
+
+补丁相对上游 v3.18.2 原版的适配点：
+
+1. `node.ts` 的 `createServerCredentialCipher` 调用在 4.0.0 已合并为单行且改为 `getCredentialsFilePath()`，补丁上下文相应调整
+2. `saveProject` 中把浏览器传来的 `hostId: "local"` 改为解构丢弃，避免 `.strict()` 模式下显式 `undefined` 的兼容问题
+
+`crypto.randomUUID` 相关的 issues #1557/#1558 在 4.0.0 **已修复**（`packages/shared/src/uuid.ts` 有 `randomUUID → getRandomValues → Math.random` 三层降级），无需额外补丁。
+
 构建完成后产物有两种获取方式：
 
 - **Artifact**：Actions 运行详情页底部下载 `zcode-cli-<run_number>.zip`
