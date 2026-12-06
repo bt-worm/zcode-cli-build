@@ -22,6 +22,13 @@ gh workflow run build-zcode-cli.yml --repo bt-worm/zcode-cli-build \
 - **Artifact**：Actions 运行详情页底部下载 `zcode-cli-<run_number>.zip`
 - **Release**：`https://github.com/bt-worm/zcode-cli-build/releases/tag/zcode-cli-4.0.0`
 
+### 最新构建结果
+
+- Workflow 运行：https://github.com/bt-worm/zcode-cli-build/actions/runs/47618786419 （成功）
+- Release：https://github.com/bt-worm/zcode-cli-build/releases/tag/zcode-cli-4.0.0
+- 产物：`zcode-4.0.0.tar.gz`（约 84.5 MB）、`sha256.txt`、`latest.json`、`install.sh`
+- 已在 Linux 上完成结构性校验：`@mbears/opentui-core-darwin-x64`、`koffi/darwin_x64/koffi.node`、`node-pty/prebuilds/darwin-x64/spawn-helper`（含可执行位）均存在，`zcode.mjs` 语法校验通过
+
 ## 2. 待上传的文件与目录（放置到 `https://xhole.us.to/file/zcode`）
 
 安装脚本 `install.sh` 会读取 `${BASE_URL}/latest.json`，再下载 `${BASE_URL}/releases/<version>/<tarball>`。
@@ -47,6 +54,26 @@ gh workflow run build-zcode-cli.yml --repo bt-worm/zcode-cli-build \
 | `install.sh` | `install.sh` |
 | `releases/4.0.0/zcode-4.0.0.tar.gz` | `releases/4.0.0/zcode-4.0.0.tar.gz` |
 | `releases/4.0.0/sha256.txt` | `releases/4.0.0/sha256.txt` |
+
+从 GitHub Release 取回这 4 个文件（平铺下载）：
+
+```bash
+gh release download zcode-cli-4.0.0 --repo bt-worm/zcode-cli-build \
+  -p zcode-4.0.0.tar.gz -p sha256.txt -p latest.json -p install.sh \
+  --dir zcode-artifacts
+
+# 按层级重新摆放后上传
+mkdir -p upload/zcode/releases/4.0.0
+cp zcode-artifacts/latest.json zcode-artifacts/install.sh upload/zcode/
+cp zcode-artifacts/zcode-4.0.0.tar.gz zcode-artifacts/sha256.txt upload/zcode/releases/4.0.0/
+find upload -type f
+# upload/zcode/latest.json
+# upload/zcode/install.sh
+# upload/zcode/releases/4.0.0/zcode-4.0.0.tar.gz
+# upload/zcode/releases/4.0.0/sha256.txt
+```
+
+把 `upload/zcode/` 的内容整体放到服务器 `/file/zcode/` 目录下即可。
 
 上传后可用以下命令验证（在目标机上）：
 
