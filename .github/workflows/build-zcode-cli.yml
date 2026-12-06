@@ -78,6 +78,9 @@ jobs:
           ZCODE_DIST_BASE_URL: ${{ github.event.inputs.dist_base_url }}
         run: |
           set -euo pipefail
+          # build:zcode 的 stageTuiRuntime 需要 @zcode/shared 等 workspace 包已有 dist，
+          # 但 buildOutputs 只构建 @zcode/cli... 闭包；先执行上游的 SEA 准备步骤补全，再完整构建。
+          pnpm build:sea:prepare
           pnpm build:zcode --base-url "${ZCODE_DIST_BASE_URL}"
 
       - name: 校验产物（结构性校验，面向 darwin-x64）
