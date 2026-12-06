@@ -105,7 +105,59 @@ node zcode-debug/zcode/bin/zcode.mjs --web \
 sudo xattr -rd com.apple.quarantine ~/.zcode/runtime
 ```
 
-## 4. 注意事项
+## 4. 首次使用：先解锁登录钥匙串（重要）
+
+ZCode 通过 macOS 钥匙串保存登录凭据。若 `login.keychain-db` 处于锁定状态（常见于用 `.tar.gz` 解压方式安装 Node、未经过官方 pkg 安装、或刚重启/远程登录），`zcode --web` 会启动失败并报：
+
+```
+Remote credential storage unavailable. Restore or create the correct private (0600), 32–4096 byte credential-secret file ... 
+code: 'CREDENTIAL_SECURE_STORAGE_UNAVAILABLE'
+```
+
+**首次使用前先解锁钥匙串：**
+
+```bash
+security unlock-keychain ~/Library/Keychains/login.keychain-db
+```
+
+然后启动：
+
+```bash
+zcode --web
+```
+
+为避免每次重启后钥匙串重新上锁导致再次失败，可将下述命令写入 `~/.zshrc`（登录时自动解锁）：
+
+```bash
+security unlock-keychain ~/Library/Keychains/login.keychain-db
+```
+
+也可在"钥匙串访问"中把登录钥匙串设置为"登录时解锁"。
+
+**备选方案**（无法解锁钥匙串时）：改用凭据密钥文件方式，绕过系统钥匙串。
+
+```bash
+# 生成 32–4096 字节的私有密钥文件
+head -c 48 /dev/urandom | base64 | tr -d '\n' > ~/.zcode/v2/credential-secret
+chmod 600 ~/.zcode/v2/credential-secret
+zcode --web
+```
+
+注意：`CREDENTIAL_SECURE_STORAGE_UNAVAILABLE` 也可能是**已有凭据的密钥指纹不匹配**（例如更换过密钥来源），此时解锁钥匙串无效，需恢复原始密钥文件。
+
+## 5. 已知无害日志
+
+启动后服务端日志可能出现以下条目，均**不影响使用**：
+
+```
+[rpc:call] marketing-touch.query FAIL ... ZodError: expected string, received undefined
+```
+
+`marketing-touch.query` 是运营活动/推广位查询接口，参数校验失败只会导致营销卡片不显示，不影响 TUI、Web、登录、会话与 Agent 功能。
+
+## 6. 注意事项
 
 - 产物内含 `darwin-x64` 原生运行时（`@mbears/opentui-core-darwin-x64`、`node-pty/prebuilds/darwin-x64/spawn-helper` 等），与构建机（Linux）无关。
 - Linux 构建机无法真实运行 darwin 二进制，workflow 中仅做结构性校验；**x64 真实运行验证请在 Mac Intel 上完成**。
+- 运行发行包需要 **Node.js 24.x**；通过 `.tar.gz` 解压并手动加入 PATH 的方式安装 Node 即可，无需官方 pkg。
+- 若首次启动报凭据存储不可用，优先执行第 4 节的钥匙串解锁命令。
