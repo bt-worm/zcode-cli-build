@@ -1,0 +1,144 @@
+name: Verify ZCode CLI on macOS (Intel x64)
+
+# 仅使用 GitHub 内部机制：跨 run 下载已有 artifact 并解锁验证，不访问任何外部下载 URL。
+# 用途：在真实 Intel macOS runner 上验证 darwin-x64 产物能否运行（Linux 构建机无法执行 darwin 二进制）。
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "产生 artifact 的 workflow run id"
+        required: true
+        default: "47618786419"
+      artifact_name:
+        description: "artifact 名称"
+        required: true
+        default: zcode-cli-7
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  NODE_VERSION: "24.14.0"
+
+jobs:
+  verify:
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+
+    steps:
+      - name: 下载 artifact（跨 run，仅 GitHub 内部）
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ github.event.inputs.artifact_name }}
+          run-id: ${{ github.event.inputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: artifact
+
+      - name: 列出 artifact 内容
+        run: |
+          set -euo pipefail
+          echo "== artifact 文件 =="
+          find artifact -type f | sort
+
+      - name: 解压运行包
+        run: |
+          set -euo pipefail
+          # artifact 的根目录由 upload-artifact 的多通配符公共前缀决定，这里自动探测。
+          tarball=$(find artifact -name "zcode-*.tar.gz" | head -1)
+          test -n "$tarball" || { echo "artifact 中找不到 zcode-*.tar.gz"; exit 1; }
+          echo "tarball: $tarball"
+          rm -rf zcode
+          mkdir -p zcode
+          tar -xzf "$tarball" -C .
+          echo "== 运行包顶层 =="
+          ls -la zcode
+          echo "== 入口文件 =="
+          ls -la zcode/bin
+
+      - name: 校验 sha256
+        run: |
+          set -euo pipefail
+          sha=$(find artifact -name "sha256.txt" | head -1)
+          test -n "$sha" || { echo "artifact 中找不到 sha256.txt"; exit 1; }
+          dir=$(dirname "$sha")
+          ( cd "$dir" && shasum -a 256 -c sha256.txt )
+
+      - name: 安装 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: 验证原生库架构（x86_64）
+        run: |
+          set -euo pipefail
+          set -x
+          otui=$(find zcode -path "*opentui-core-darwin-x64/libopentui.dylib" | head -1)
+          koffi=$(find zcode -path "*koffi/build/koffi/darwin_x64/koffi.node" | head -1)
+          ptynode=$(find zcode -path "*node-pty/prebuilds/darwin-x64/pty.node" | head -1)
+          uptr=$(find zcode -path "*unsafe-pointer/prebuilds/darwin-x64/unsafe-pointer.node" | head -1)
+          file "$otui" "$koffi" "$ptynode" "$uptr"
+          set +x
+          for f in "$otui" "$koffi" "$ptynode" "$uptr"; do
+            file "$f" | grep -q "x86_64" || { echo "不是 x86_64: $f"; exit 1; }
+          done
+          echo "== runner 架构 =="
+          uname -m
+          node -p "process.arch + ' / ' + process.platform + ' / node ' + process.version"
+
+      - name: 验证 --version
+        run: |
+          set -euo pipefail
+          out=$(node zcode/bin/zcode.mjs --version)
+          echo "version output: $out"
+          test "$out" = "4.0.0" || { echo "unexpected version: $out"; exit 1; }
+
+      - name: 验证 --help
+        run: |
+          set -euo pipefail
+          node zcode/bin/zcode.mjs --help
+
+      - name: 验证原生库可加载（node-pty / koffi）
+        env:
+          GITHUB_WORKSPACE: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          probe="$RUNNER_TEMP/probe.mjs"
+          {
+            echo 'import { createRequire } from "node:module";'
+            echo 'import { execSync } from "node:child_process";'
+            echo 'const root = process.env.GITHUB_WORKSPACE;'
+            echo 'const findFile = (p) => execSync(`find ${JSON.stringify(root + "/zcode")} -type f -path ${JSON.stringify(p)} | head -1`).toString().trim();'
+            echo 'const pairs = [["node-pty", "*/node-pty/package.json"], ["koffi", "*/koffi/package.json"]];'
+            echo 'let failed = false;'
+            echo 'for (const [name, pat] of pairs) {'
+            echo '  const pkg = findFile(pat);'
+            echo '  console.log(name, "pkg:", pkg || "(none)");'
+            echo '  if (!pkg) { console.log("skip(未找到):", name); continue; }'
+            echo '  try { const req = createRequire(pkg); req(pkg.replace(/package\.json$/, "")); console.log("loaded:", name); }'
+            echo '  catch (e) { console.error("FAILED:", name, e?.message); failed = true; }'
+            echo '}'
+            echo 'if (failed) process.exit(1);'
+          } > "$probe"
+          node "$probe"
+
+      - name: 验证 TUI 可启动（非交互 PTY，8 秒后退出）
+        run: |
+          set -euo pipefail
+          set +e
+          script -q /dev/null node zcode/bin/zcode.mjs < /dev/null > "$RUNNER_TEMP/tui.out" 2>&1 &
+          tui_pid=$!
+          sleep 8
+          kill "$tui_pid" 2>/dev/null
+          wait "$tui_pid" 2>/dev/null
+          echo "== TUI 输出（截断） =="
+          head -c 2000 "$RUNNER_TEMP/tui.out"
+          echo
+          if grep -qiE "cannot find module|MODULE_NOT_FOUND|dlopen|invalid mach-o|bad cpu type" "$RUNNER_TEMP/tui.out"; then
+            echo "TUI 输出包含致命错误关键字"
+            exit 1
+          fi
+          echo "TUI 启动检查通过"
+
+      - name: 汇总
+        run: echo "macOS Intel x64 验证通过"
