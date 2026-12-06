@@ -47,10 +47,23 @@ gh workflow run build-zcode-cli.yml --repo bt-worm/zcode-cli-build \
 
 ### 最新构建结果
 
-- Workflow 运行：https://github.com/bt-worm/zcode-cli-build/actions/runs/47618786419 （成功）
+- Workflow 运行（含 #1161 补丁，`upstream_ref=v4.0.0`）：https://github.com/bt-worm/zcode-cli-build/actions/runs/47671040353 （成功）
+- 首次构建（无补丁）：https://github.com/bt-worm/zcode-cli-build/actions/runs/47618786419 （成功）
+- Mac x86_64 验证：https://github.com/bt-worm/zcode-cli-build/actions/runs/47622266258 （成功）
 - Release：https://github.com/bt-worm/zcode-cli-build/releases/tag/zcode-cli-4.0.0
-- 产物：`zcode-4.0.0.tar.gz`（约 84.5 MB）、`sha256.txt`、`latest.json`、`install.sh`
-- 已在 Linux 上完成结构性校验：`@mbears/opentui-core-darwin-x64`、`koffi/darwin_x64/koffi.node`、`node-pty/prebuilds/darwin-x64/spawn-helper`（含可执行位）均存在，`zcode.mjs` 语法校验通过
+- 产物：`zcode-4.0.0.tar.gz`（约 88.5 MB）、`sha256.txt`、`latest.json`、`install.sh`
+- 结构校验：`@mbears/opentui-core-darwin-x64`、`koffi/darwin_x64/koffi.node`、`node-pty/prebuilds/darwin-x64/spawn-helper`（含可执行位）均存在，`zcode.mjs` 语法校验通过
+- `latest.json` 中 `baseUrl` 为 `file:///tmp/zcode/`
+
+#### Mac Intel 实测结论（#1161 问题一）
+
+| 检查项 | 结果 |
+|---|---|
+| `project.resolveSessionDirectories` / `zcode-agent.sendConversationCommandV4` | ✅ 返回 OK |
+| Web 端新建项目、选项目 | ✅ 正常 |
+| 发消息后 `workspacePath` 呈现 | ✅ 纯路径（非 remote-style 身份） |
+| 模型回复渲染 | ✅ 正常（`glm-5.4` 除外，见第 5 节） |
+| `project.host-offline` / `remote-project-required` / `host-immutable` / `host-removed` | ✅ 日志中均未出现 |
 
 ## 2. 待上传的文件与目录（放置到 `https://xhole.us.to/file/zcode` 或本地 `/tmp/zcode`）
 
@@ -147,6 +160,28 @@ node zcode-debug/zcode/bin/zcode.mjs --web \
 sudo xattr -rd com.apple.quarantine ~/.zcode/runtime
 ```
 
+### 覆盖安装（无需先卸载）
+
+`install.sh` 是幂等的，可直接覆盖安装。它把新版本解压到 `releases/<version>.new` 暂存，再整体替换 `releases/<version>`，最后原子更新 `current` 软链接。`~/.zcode/` 下的会话、设置、`v2/credential-secret` 等不在安装目录内，不受影响。
+
+```bash
+# 先用原命令确认目录层级完整
+ls /tmp/zcode/latest.json
+ls /tmp/zcode/releases/4.0.0/
+
+# 覆盖安装
+curl -fsSL file:///tmp/zcode/install.sh | sh
+```
+
+> **必须先停掉正在运行的实例**（`pkill -f "zcode.mjs --web"`）。替换会删除运行中进程已加载的文件，老进程随后懒加载模块或派生 `spawn-helper` 子进程时会失败。
+
+`install.sh` 不校验 sha256，如需完整性校验可手动比对：
+
+```bash
+cd /tmp/zcode && shasum -a 256 releases/4.0.0/zcode-4.0.0.tar.gz
+cat releases/4.0.0/sha256.txt
+```
+
 ## 4. 首次使用：先解锁登录钥匙串（重要）
 
 ZCode 通过 macOS 钥匙串保存登录凭据。若 `login.keychain-db` 处于锁定状态（常见于用 `.tar.gz` 解压方式安装 Node、未经过官方 pkg 安装、或刚重启/远程登录），`zcode --web` 会启动失败并报：
@@ -196,6 +231,25 @@ zcode --web
 ```
 
 `marketing-touch.query` 是运营活动/推广位查询接口，参数校验失败只会导致营销卡片不显示，不影响 TUI、Web、登录、会话与 Agent 功能。
+
+```
+Unknown channel: window-controller
+```
+
+`window-controller` 是桌面端（Electron）专属的 IPC 通道。CLI / Web 模式下没有该模块，服务端收到后忽略即可。
+
+### 模型空响应（`empty_model_response`）
+
+Web 端发消息时若出现：
+
+```
+模型未返回任何内容
+provider=account:bigmodel-start-plan model=glm-5.4 reason=empty_model_response
+```
+
+含义是上游返回 HTTP 成功，但流内 0 文本、0 工具调用、finishReason 非 stop、usage 为 0。判定逻辑见 `apps/zcode-cli/packages/core/src/runtime/helpers/model-errors.ts` 的 `isSuspiciousEmptyModelResult`。
+
+**与本地构建和 #1161 补丁无关**。实测中 `glm-5.4` 会出现，换用其他模型（如 `GLM-5.3-Flash`）即恢复正常。若需进一步归因，可查日志中的 `buildSuspiciousEmptyDiagnostics` 输出字段 `providerBusinessCodeFromMetadata` / `finishReason` / `outboundHeaderKeys`。
 
 ## 6. 注意事项
 
