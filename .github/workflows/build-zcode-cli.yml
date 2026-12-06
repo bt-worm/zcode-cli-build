@@ -12,9 +12,9 @@ on:
         required: false
         default: main
       dist_base_url:
-        description: "ZCODE_DIST_BASE_URL（发行包下载根地址）"
+        description: "ZCODE_DIST_BASE_URL（发行包下载根地址，支持 https:// 或 file:///本地目录/）"
         required: false
-        default: https://xhole.us.to/file/zcode
+        default: file://tmp/zcode/
 
 permissions:
   contents: write

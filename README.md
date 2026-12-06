@@ -12,7 +12,7 @@
 ```bash
 gh workflow run build-zcode-cli.yml --repo bt-worm/zcode-cli-build \
   -f upstream_ref=main \
-  -f dist_base_url=https://xhole.us.to/file/zcode
+  -f dist_base_url=file://tmp/zcode/
 ```
 
 也可在 GitHub 仓库 **Actions → Build ZCode CLI → Run workflow** 手动触发。
@@ -29,10 +29,10 @@ gh workflow run build-zcode-cli.yml --repo bt-worm/zcode-cli-build \
 - 产物：`zcode-4.0.0.tar.gz`（约 84.5 MB）、`sha256.txt`、`latest.json`、`install.sh`
 - 已在 Linux 上完成结构性校验：`@mbears/opentui-core-darwin-x64`、`koffi/darwin_x64/koffi.node`、`node-pty/prebuilds/darwin-x64/spawn-helper`（含可执行位）均存在，`zcode.mjs` 语法校验通过
 
-## 2. 待上传的文件与目录（放置到 `https://xhole.us.to/file/zcode`）
+## 2. 待上传的文件与目录（放置到 `https://xhole.us.to/file/zcode` 或本地 `/tmp/zcode`）
 
 安装脚本 `install.sh` 会读取 `${BASE_URL}/latest.json`，再下载 `${BASE_URL}/releases/<version>/<tarball>`。
-因此**必须保持以下相对层级**，根目录即 `https://xhole.us.to/file/zcode/`：
+无论用 HTTP 还是本地目录，都要**保持以下相对层级**（根目录即托管目录，如 `https://xhole.us.to/file/zcode/` 或 `/tmp/zcode/`）：
 
 ```
 /file/zcode/                          ← 该地址对应的服务器目录
@@ -74,6 +74,25 @@ find upload -type f
 ```
 
 把 `upload/zcode/` 的内容整体放到服务器 `/file/zcode/` 目录下即可。
+
+### 使用 `file://` 本地路径（无需 HTTP 托管）
+
+`build:zcode --base-url` 支持 `file://` 协议，`install.sh` 内部用 `curl` 读取，可直接从本地目录安装，适合内网/离线分发。当前 workflow 默认使用：
+
+```bash
+pnpm build:zcode --base-url "file://tmp/zcode/"
+```
+
+> 注意：标准 file URI 中路径以第三个斜杠开始，绝对路径应写作 `file:///tmp/zcode/`；`file://tmp/zcode/` 会被部分解析器把 `tmp` 当作主机名。若安装时 `curl` 报错，请改用 `file:///tmp/zcode/`。
+
+安装时同样指向该目录：
+
+```bash
+# 产物需先放到 /tmp/zcode
+ZCODE_DIST_BASE_URL="file:///tmp/zcode/" sh /tmp/zcode/install.sh
+```
+
+`latest.json` 中会记录该地址作为默认 `baseUrl`。只要目录保持同样层级（`latest.json`、`install.sh`、`releases/<version>/...`），即可离线安装。
 
 上传后可用以下命令验证（在目标机上）：
 
