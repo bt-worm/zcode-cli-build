@@ -1,0 +1,147 @@
+name: Build ZCode CLI (macOS x86_64 target)
+
+# 本 workflow 位于"空壳"仓库，运行时先把官方源 zai-org/ZCode 克隆到子目录 zcode-src，
+# 在 ubuntu-latest 上仅构建命令行版（不构建桌面版）。
+# 产物是 JS + 预编译原生库（含 darwin-x64），与构建机架构无关；
+# Linux 上无法真实运行 darwin 二进制，故冒烟测试降级为结构性校验，x64 实机测试由用户完成。
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "上游 zai-org/ZCode 的分支或 tag（默认 main，锁定 v4.0.0 可填 tag）"
+        required: false
+        default: main
+      dist_base_url:
+        description: "ZCODE_DIST_BASE_URL（发行包下载根地址）"
+        required: false
+        default: https://xhole.us.to/file/zcode
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM_REPO: https://github.com/zai-org/ZCode.git
+  NODE_VERSION: "24.14.0"
+  PNPM_VERSION: "10.33.2"
+
+jobs:
+  build:
+    # 使用 Linux runner 构建；产物面向 macOS Intel(x86-64)，运行验证由用户在真实 Mac 上完成。
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout 本仓库
+        uses: actions/checkout@v4
+        with:
+          path: control
+
+      - name: 克隆官方源 ZCode
+        env:
+          REF: ${{ github.event.inputs.upstream_ref }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "${REF:-main}" "$UPSTREAM_REPO" zcode-src
+          echo "== 上游 commit =="
+          git -C zcode-src log -1 --format='%H %s'
+
+      - name: 安装 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+          cache-dependency-path: zcode-src/pnpm-lock.yaml
+
+      - name: 安装 pnpm
+        run: |
+          set -euo pipefail
+          corepack enable
+          corepack prepare "pnpm@${PNPM_VERSION}" --activate
+          pnpm --version
+
+      - name: 安装依赖
+        working-directory: zcode-src
+        run: pnpm install --frozen-lockfile
+
+      - name: 构建 CLI 发行包
+        working-directory: zcode-src
+        env:
+          ZCODE_DIST_BASE_URL: ${{ github.event.inputs.dist_base_url }}
+        run: |
+          set -euo pipefail
+          pnpm build:zcode --base-url "${ZCODE_DIST_BASE_URL}"
+
+      - name: 校验产物（结构性校验，面向 darwin-x64）
+        working-directory: zcode-src
+        run: |
+          set -euo pipefail
+          echo "== 产物目录 =="
+          find dist/zcode -maxdepth 3 -type f | sort
+          echo "== latest.json =="
+          cat dist/zcode/latest.json
+
+          ver=$(node -p "require('./dist/zcode/latest.json').version")
+          tar -xzf "dist/zcode/releases/${ver}/zcode-${ver}.tar.gz" -C dist/zcode/smoke
+
+          echo "== 校验必需文件 =="
+          for f in \
+            "dist/zcode/smoke/zcode/bin/zcode.mjs" \
+            "dist/zcode/smoke/zcode/agent/zcode.cjs" \
+            "dist/zcode/smoke/zcode/server/entry-http.js"; do
+            test -f "$f" || { echo "missing: $f"; exit 1; }
+            echo "ok: $f"
+          done
+
+          echo "== 校验 darwin-x64 原生运行时 =="
+          test -e "dist/zcode/smoke/zcode/node_modules/@mbears/opentui-core-darwin-x64" \
+            || { echo "missing opentui-core-darwin-x64"; exit 1; }
+          test -e "dist/zcode/smoke/zcode/node_modules/node-pty/prebuilds/darwin-x64/spawn-helper" \
+            || { echo "missing node-pty darwin-x64 spawn-helper"; exit 1; }
+          echo "ok: darwin-x64 原生运行时存在"
+
+          echo "== 校验 spawn-helper 可执行位 =="
+          test -x "dist/zcode/smoke/zcode/node_modules/node-pty/prebuilds/darwin-x64/spawn-helper" \
+            || { echo "spawn-helper 不可执行"; exit 1; }
+          echo "ok: spawn-helper 可执行"
+
+          echo "== 校验入口脚本语法 =="
+          node --check "dist/zcode/smoke/zcode/bin/zcode.mjs"
+          echo "ok: zcode.mjs 语法校验通过"
+
+          echo "== 校验 tar 内权限位 =="
+          tar -tvzf "dist/zcode/releases/${ver}/zcode-${ver}.tar.gz" | grep -E "bin/zcode\.mjs$|darwin-x64/spawn-helper$"
+          echo "struct-check ok"
+
+      - name: 上传 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zcode-cli-${{ github.run_number }}
+          path: |
+            zcode-src/dist/zcode/releases/**
+            zcode-src/dist/zcode/latest.json
+            zcode-src/dist/zcode/install.sh
+          if-no-files-found: error
+
+      - name: 发布到 GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF: ${{ github.event.inputs.upstream_ref }}
+        run: |
+          set -euo pipefail
+          ver=$(node -p "require('./zcode-src/dist/zcode/latest.json').version")
+          tag="zcode-cli-${ver}"
+          if gh release view "$tag" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "$tag" --clobber --repo "${GITHUB_REPOSITORY}" \
+              "./zcode-src/dist/zcode/releases/${ver}/zcode-${ver}.tar.gz" \
+              "./zcode-src/dist/zcode/releases/${ver}/sha256.txt" \
+              "./zcode-src/dist/zcode/latest.json" \
+              "./zcode-src/dist/zcode/install.sh"
+          else
+            gh release create "$tag" --repo "${GITHUB_REPOSITORY}" \
+              --title "ZCode CLI ${ver} (macOS x86_64)" \
+              --notes "由 zai-org/ZCode@${REF:-main} 构建，仅命令行版，产物内含 darwin-x64 运行时。" \
+              "./zcode-src/dist/zcode/releases/${ver}/zcode-${ver}.tar.gz" \
+              "./zcode-src/dist/zcode/releases/${ver}/sha256.txt" \
+              "./zcode-src/dist/zcode/latest.json" \
+              "./zcode-src/dist/zcode/install.sh"
+          fi
