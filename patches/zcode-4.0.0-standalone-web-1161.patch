@@ -1,0 +1,135 @@
+diff --git a/packages/services/src/node.ts b/packages/services/src/node.ts
+index 5b4b636..5d5e019 100644
+--- a/packages/services/src/node.ts
++++ b/packages/services/src/node.ts
+@@ -3614,10 +3614,15 @@ export async function createServerHostServices(options: {
+   const credentialCipherProvider =
+     options.credentialCipherProvider ??
+     (await createServerCredentialCipher({ filePath: getCredentialsFilePath() }));
+-  const projectStorageHostId = remoteHostIdFromWorkspaceIdentity(
+-    buildServerRemoteWorkspaceIdentity({ serverId: options.sourceServerId, workspacePath: "/" }),
+-  );
+-  if (!projectStorageHostId) throw new Error("Invalid Source Server storage identity");
++  // Standalone-web fix (zai-org/feedback#1161) — the standalone server shares
++  // this machine's project store with a desktop running on the same host,
++  // so it must read/write the SAME "local" partition the desktop uses.
++  // Upstream partitions standalone servers under a remote-style identity,
++  // which makes desktop-created projects invisible in the web UI and
++  // web-created projects invisible on the desktop. The server's advertised
++  // remote HOST identity (serverId/workspace identities) is untouched —
++  // only the project/task storage partition joins "local".
++  const projectStorageHostId = "local";
+   // Bug 原因：billing/balance 把 X-Device-Mid 当必填，而独立 Server 主机没有 Desktop main 写设备身份，
+   // buildZCodeSourceHeaders() 又只读不生成。原修复只放在旧 stdio entry，SSH/WSL/Docker 的 Core 与
+   // Lite HTTP 入口共用本装配却没有确保，首次 Start Plan 权益查询返回 400，Start 模型被判为不可用。
+@@ -3637,10 +3642,14 @@ export async function createServerHostServices(options: {
+       buildServerRemoteWorkspaceIdentity({ serverId: options.sourceServerId, workspacePath }),
+     onResolved: ({ workspacePath, canonicalWorkspaceKey }) => {
+       workspaceIdentityMapper.register({
+-        stableIdentity: buildServerRemoteWorkspaceIdentity({
+-          serverId: options.sourceServerId,
+-          workspacePath,
+-        }),
++        // Standalone-web fix (zai-org/feedback#1161) — present the browser a
++        // plain-path identity. A remote-style stable identity makes the web
++        // client classify the workspace as a remote target without a remote
++        // session (rpcReady=false), and every composer dispatch then fails
++        // client-side with the draft-creation toast. The identity channel
++        // still maps path -> canonical server-side, so routing is
++        // preserved for registered workspaces.
++        stableIdentity: workspacePath,
+         canonicalIdentity: canonicalWorkspaceKey,
+       });
+     },
+diff --git a/packages/services/src/project/index.ts b/packages/services/src/project/index.ts
+index c6225fc..27af671 100644
+--- a/packages/services/src/project/index.ts
++++ b/packages/services/src/project/index.ts
+@@ -133,8 +133,24 @@ export function createProjectService(options: {
+   /** 彻底删除数据：副作用端口与同一 Host 的行操作；缺省时两条命令报 project.data-unavailable。 */
+   data?: { port: ProjectDataPort; repository(): Promise<ProjectDataRepositoryContract> };
+ }): IProjectService {
++  // Standalone-web fix (zai-org/feedback#1161) — the standalone server owns
++  // this machine's filesystem but keeps a remote-style ownerHostId, while
++  // the web client addresses this very machine as "local". The alias below
++  // exposes the server's own service to that name; desktop remote hosts
++  // have resolveHost and keep byte-identical behavior, and the alias goes
++  // inert the moment upstream provides a resolveHost of its own.
++  const isStandaloneServer =
++    !options.resolveHost && Boolean(options.ownerHostId && options.ownerHostId !== "local");
++  // presentation helper — rows leaving the standalone server always
++  // carry the browser's name for this machine; storage keeps the real owner.
++  const presentProject = (project: VirtualProject): VirtualProject =>
++    isStandaloneServer && project.hostId !== "local" ? { ...project, hostId: "local" } : project;
+   const route = async (hostId?: string) => {
+     if (!hostId || hostId === (options.ownerHostId ?? "local")) return null;
++    // "local" from the browser means this server; without the alias
++    // the folder picker dies with project.host-offline
++    // (upstream: zai-org/feedback#1161).
++    if (isStandaloneServer && hostId === "local") return null;
+     if (!options.resolveHost) throw new Error("project.host-offline");
+     return options.resolveHost(hostId);
+   };
+@@ -177,7 +193,7 @@ export function createProjectService(options: {
+               includeDeleted: params?.includeDeleted,
+               includeTasks: false,
+             }).projects,
+-          );
++          ).then((projects) => projects.map(presentProject)); // same rule as readTree
+     },
+     async readTree(params) {
+       const remote = await route(params?.hostId);
+@@ -191,7 +207,12 @@ export function createProjectService(options: {
+         includeDeleted: params?.includeDeleted,
+         includeDeletedTasks: params?.includeDeletedTasks,
+       });
+-      return { ...tree, projects: await projectPrimaryRootStatuses(tree.projects) };
++      // rows leaving the standalone server are presented with the
++      // browser's own name for this machine ("local"); otherwise composer
++      // pickers and automation lists filter them out as foreign-host rows
++      // (upstream: zai-org/feedback#1161).
++      const projects = (await projectPrimaryRootStatuses(tree.projects)).map(presentProject);
++      return { ...tree, projects };
+     },
+     async saveProject(input) {
+       input = saveProjectSchema.parse(input);
+@@ -199,6 +220,14 @@ export function createProjectService(options: {
+         throw new Error("project.invalid-directory-open");
+       const remote = await route(input.hostId);
+       if (remote) return remote.saveProject(input);
++      // the browser addresses this machine as "local"; project rows
++      // are partitioned under the server's own host id, so drop the alias
++      // before the repository's host-immutable check
++      // (upstream: zai-org/feedback#1161).
++      if (isStandaloneServer && input.hostId === "local") {
++        const { hostId: _localAlias, ...rest } = input;
++        input = rest;
++      }
+       const roots = input.roots
+         ? [
+             ...new Set(
+@@ -220,7 +249,12 @@ export function createProjectService(options: {
+         ...(input.primaryRoot ? { primaryRoot: normalize(input.primaryRoot) } : {}),
+       });
+       await changed();
+-      return result;
++      // the stored row carries the server's host id; report it to
++      // the browser as "local" (its own name for this machine), or
++      // ProjectCreation.saved() mistakes the owner for a removed remote host
++      // and throws remote-project.host-removed
++      // (upstream: zai-org/feedback#1161).
++      return presentProject(result);
+     },
+     async deleteProject(id, hostId) {
+       const remote = await route(hostId);
+@@ -245,7 +279,9 @@ export function createProjectService(options: {
+         roots: project.roots.map((root) => root.rootPath),
+       });
+       await changed();
+-      return result;
++      // same presentation rule as saveProject above
++      // (upstream: zai-org/feedback#1161).
++      return presentProject(result);
+     },
+     async moveTask(input) {
+       const remote = await route(input.hostId);

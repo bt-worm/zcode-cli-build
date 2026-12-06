@@ -45,6 +45,22 @@ jobs:
           echo "== 上游 commit =="
           git -C zcode-src log -1 --format='%H %s'
 
+      # zai-org/feedback#1161 问题一：自托管 zcode --web 下 Web 端无法建项目/发消息。
+      # 上游把独立 Server 的项目存储分区挂在 remote-style 身份下，而 Web 客户端以 "local"
+      # 称呼本机，导致 host-offline / remote-project-required / host-immutable / host-removed。
+      # 补丁已适配 4.0.0（createServerCredentialCipher 已合并为单行）。上游修复后应移除此步。
+      - name: 应用 standalone-web 补丁 (zai-org/feedback#1161)
+        working-directory: zcode-src
+        run: |
+          set -euo pipefail
+          patch_file="$GITHUB_WORKSPACE/control/patches/zcode-4.0.0-standalone-web-1161.patch"
+          test -f "$patch_file" || { echo "missing patch: $patch_file"; exit 1; }
+          # 先 --check：上游结构变化时立即失败，避免带着未打补丁的树继续构建。
+          git apply --check -v "$patch_file"
+          git apply "$patch_file"
+          echo "== 补丁已应用 =="
+          git diff --stat
+
       # 先装 pnpm，再 setup-node 才能启用 pnpm 缓存（setup-node 的 cache: pnpm 需要 PATH 中已有 pnpm）。
       - name: 安装 pnpm（corepack）
         run: |
