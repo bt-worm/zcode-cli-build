@@ -70,7 +70,12 @@ jobs:
 
       - name: 安装依赖
         working-directory: zcode-src
-        run: pnpm install --frozen-lockfile
+        run: |
+          set -euo pipefail
+          # hoisted 链接器下高并发安装偶发 ENOENT（bundle-require/esbuild 重命名竞态）。
+          # 失败时清理 node_modules 后重试一次。
+          pnpm install --frozen-lockfile \
+            || { echo "install failed, retrying after cleanup"; rm -rf node_modules; pnpm install --frozen-lockfile; }
 
       - name: 构建 CLI 发行包
         working-directory: zcode-src
