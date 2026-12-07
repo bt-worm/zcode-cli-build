@@ -53,11 +53,20 @@ jobs:
           pnpm --filter "@zcode/cli..." build
           echo "== cli dist =="
           ls -la apps/zcode-cli/packages/cli/dist/
-          echo "== tui dist =="
-          ls -la apps/zcode-cli/packages/tui/dist/ | head -n 25 || true
-          echo "== provider 目录 =="
-          du -sh apps/zcode-cli/packages/cli/dist/provider
           node apps/zcode-cli/packages/cli/dist/zcode.cjs --version || true
+
+      - name: 诊断 node_modules 布局
+        working-directory: src
+        run: |
+          set -euo pipefail
+          echo "== 根 node_modules 是否有 @zcode =="
+          ls node_modules/@zcode 2>/dev/null || echo "(无)"
+          echo "== cli/node_modules =="
+          ls apps/zcode-cli/packages/cli/node_modules 2>/dev/null | head -n 20 || echo "(无)"
+          echo "== tui 真实路径 =="
+          node -e 'console.log(require.resolve("@zcode/tui/package.json", { paths: [process.cwd() + "/apps/zcode-cli/packages/cli"] }))' || echo "(解析失败)"
+          echo "== tui package.json dependencies =="
+          node -e 'const p=require(require.resolve("@zcode/tui/package.json", { paths: [process.cwd() + "/apps/zcode-cli/packages/cli"] }));console.log(Object.keys(p.dependencies||{}).join("\n"))' || true
 
       - name: 测量运行时闭包占用
         working-directory: src
@@ -70,115 +79,117 @@ jobs:
           const { createRequire } = require("node:module");
 
           const root = process.cwd();
-          const cliDist = path.join(root, "apps/zcode-cli/packages/cli/dist");
-          const cliCjs = path.join(cliDist, "zcode.cjs");
-
-          // 从 src/package.json 作为解析根（workspace 的 node_modules 在此）
-          const rootReq = createRequire(path.join(root, "package.json"));
+          const cliPkgDir = path.join(root, "apps/zcode-cli/packages/cli");
 
           const kb = (p) => {
             try { return parseInt(execSync(`du -sk ${JSON.stringify(p)}`).toString().trim().split(/\s+/)[0]); }
             catch { return 0; }
           };
 
-          const seen = new Map(); // realdir -> id
-          const origin = new Map(); // id -> "external:xxx" | "dep-of:yyy" | "cli"
+          const seen = new Map();      // realdir -> id
+          const origin = new Map();    // id -> 来源
+          const isLinux = () => true;  // runner 为 linux-x64
 
-          function pkgDirOf(spec, fromDir) {
-            const r = createRequire(path.join(fromDir, "package.json"));
-            const p = r.resolve(spec + "/package.json");
-            return fs.realpathSync(p.replace(/\/package\.json$/, ""));
+          // 平台原生可选包过滤：只保留本平台
+          function keepOptional(name) {
+            const m = /^(@?[^/]+\/[^/]+|[^/]+)-(darwin|win32|linux|freebsd|android)-(arm64|arm|x64|ia32|gnueabihf|musl|gnu)/.exec(name);
+            if (!m) return true;
+            if (!/(opentui|keyring|koffi|sharp|esbuild|swc|rollup|native)/i.test(name) &&
+                !/-(darwin|win32|linux|freebsd|android)-(arm64|arm|x64|ia32|gnueabihf|musl|gnu)/.test(name)) return true;
+            return /-(linux-x64|linux-x64-gnu)$/.test(name);
           }
 
-          function walk(dir, originTag) {
-            const real = fs.realpathSync(dir);
+          // 解析一个 spec 到真实包目录，从 fromDir 出发（Node 解析规则）
+          function resolvePkgDir(spec, fromDir) {
+            const req = createRequire(path.join(fromDir, "__resolver__.js"));
+            const p = req.resolve(spec + "/package.json");
+            return fs.realpathSync(path.dirname(p));
+          }
+
+          function walk(pkgDir, tag) {
+            let real;
+            try { real = fs.realpathSync(pkgDir); } catch { return; }
             if (seen.has(real)) return;
             let meta;
-            try { meta = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8")); } catch { return; }
+            try { meta = JSON.parse(fs.readFileSync(path.join(real, "package.json"), "utf8")); } catch { return; }
             const id = `${meta.name}@${meta.version}`;
             seen.set(real, id);
-            if (!origin.has(id)) origin.set(id, originTag);
+            if (!origin.has(id)) origin.set(id, tag);
 
-            const deps = { ...(meta.dependencies || {}), ...(meta.optionalDependencies || {}) };
-            for (const n of Object.keys(deps)) {
-              const optOnly = meta.optionalDependencies && meta.optionalDependencies[n] && !meta.dependencies?.[n];
-              if (optOnly) {
-                // 只跟随 linux-x64 可安装的原生 optional 包，其余跳过（模拟本平台）
-                const platformNative = /-(darwin|win32|linux|freebsd)-(arm64|arm|x64|ia32|gnueabihf|musl|gnu)/.test(n);
-                if (platformNative && !/-(linux-x64|linux-x64-gnu)$/.test(n)) continue;
+            const deps = Object.keys(meta.dependencies || {});
+            const optDeps = Object.keys(meta.optionalDependencies || {})
+              .filter((n) => !(meta.dependencies || {})[n]);
+            for (const n of deps) {
+              let d; try { d = resolvePkgDir(n, real); } catch { continue; }
+              walk(d, `dep:${id}`);
+            }
+            for (const n of optDeps) {
+              if (!keepOptional(n)) {
+                // 记录被跳过的平台包（用于裁剪估算）
+                skipped.push({ name: n, parent: id });
+                continue;
               }
-              let p;
-              try { p = pkgDirOf(n, dir); } catch { continue; }
-              walk(p, `dep-of:${id}`);
+              let d; try { d = resolvePkgDir(n, real); } catch { continue; }
+              walk(d, `opt:${id}`);
             }
           }
+          const skipped = [];
 
-          // 1) CLI 自身的 dist 是根
-          walk(cliDist, "cli");
-          // 2) 四个 external 从 src 根解析（pnpm workspace 提升）
+          // 起点 1：CLI 自身包目录（其 node_modules 才是真实解析起点）
+          walk(cliPkgDir, "cli");
+
+          // 起点 2：四个 external 全部从 cli 包目录解析
           const externals = ["@zcode/tui", "playwright-core", "koffi", "@napi-rs/keyring"];
-          const extInfo = {};
+          console.log("== external 解析 ==");
           for (const name of externals) {
-            try {
-              const d = pkgDirOf(name, root);
-              extInfo[name] = d;
-              walk(d, `external:${name}`);
-            } catch (e) {
-              extInfo[name] = null;
-            }
+            let d = null;
+            try { d = resolvePkgDir(name, cliPkgDir); } catch {}
+            console.log(`  ${name}: ${d ?? "(null)"}`);
+            if (d) walk(d, `external:${name}`);
           }
 
-          console.log("== external 解析 ==");
-          for (const [k, v] of Object.entries(extInfo)) console.log(`  ${k}: ${v}`);
-
-          // 汇总
           const rows = [];
           let totalKB = 0;
           for (const [dir, id] of seen) {
             const k = kb(dir);
             totalKB += k;
-            rows.push({ id, kb: k, origin: origin.get(id) });
+            rows.push({ id, kb: k, dir, origin: origin.get(id) });
           }
           rows.sort((a, b) => b.kb - a.kb);
 
           console.log(`\n== 运行时可达包: ${rows.length} 个，合计 ${(totalKB / 1024).toFixed(1)} MB ==`);
-          console.log("\n== 体积最大的 30 个 ==");
-          for (const r of rows.slice(0, 30)) console.log(`  ${(r.kb / 1024).toFixed(2).padStart(9)} MB  ${r.id}`);
+          console.log("\n== 全部包（按体积降序）==");
+          for (const r of rows) console.log(`${(r.kb / 1024).toFixed(3).padStart(10)} MB  ${r.id}`);
 
-          // CLI dist 分解
+          // CLI dist 明细
+          const cliDist = path.join(cliPkgDir, "dist");
           console.log("\n== CLI dist 明细 ==");
+          let cliDistKB = 0;
+          let mapSize = 0;
           for (const f of fs.readdirSync(cliDist)) {
             const p = path.join(cliDist, f);
             const st = fs.statSync(p);
-            console.log(`  ${(st.size / 1024 / 1024).toFixed(2).padStart(9)} MB  ${f}`);
+            const sz = kb(p);
+            cliDistKB += sz;
+            if (f === "zcode.cjs.map") mapSize = st.size;
+            console.log(`${(sz / 1024).toFixed(2).padStart(10)} MB  ${f}`);
           }
-          const cliDistKB = kb(cliDist);
-          const mapKB = (() => { try { return kb(cliCjs + ".map"); } catch { return 0; } })();
-          let mapSize = 0;
-          try { mapSize = fs.statSync(cliCjs + ".map").size; } catch {}
+
+          // 统计
+          const wsKB = rows.filter((r) => /^(@zcode\/|debug@)/.test(r.id)).reduce((s, r) => s + r.kb, 0);
+          const extKB = totalKB - wsKB;
 
           console.log("\n=== 汇总 ===");
-          console.log(`cli/dist 总计(含 sourcemap):   ${(cliDistKB / 1024).toFixed(1)} MB`);
-          console.log(`其中 zcode.cjs.map:          ${(mapSize / 1024 / 1024).toFixed(1)} MB`);
-          console.log(`运行时包合计(不含 cli/dist):   ${(totalKB / 1024).toFixed(1)} MB`);
-          console.log(`部署总计(去 sourcemap):        ${((totalKB + cliDistKB - mapSize / 1024) / 1024).toFixed(1)} MB`);
+          console.log(`CLI dist（含 sourcemap ${(mapSize / 1024 / 1024).toFixed(1)} MB）: ${(cliDistKB / 1024).toFixed(1)} MB`);
+          console.log(`运行时依赖包合计:                                  ${(totalKB / 1024).toFixed(1)} MB`);
+          console.log(`  其中 @zcode/* + debug（workspace dist）:          ${(wsKB / 1024).toFixed(1)} MB`);
+          console.log(`  其中第三方 npm 包:                                ${(extKB / 1024).toFixed(1)} MB`);
+          console.log(`部署总计（扣除 zcode.cjs.map）:                     ${((cliDistKB - mapSize / 1024 + totalKB) / 1024).toFixed(1)} MB`);
 
-          // 平台裁剪：非 darwin-x64 原生包
-          const cutPat = /@mbears\/opentui-core-(darwin-arm64|linux-arm64|linux-x64|win32-arm64|win32-x64)@|@napi-rs\/keyring-(darwin-arm64|linux-|win32-|freebsd-)/;
-          const cut = rows.filter((r) => cutPat.test(r.id));
-          const cutKB = cut.reduce((s, r) => s + r.kb, 0);
-          console.log(`\n== 非 darwin-x64 原生包: ${cut.length} 个，合计 ${(cutKB / 1024).toFixed(1)} MB ==`);
-          for (const r of cut) console.log(`  ${(r.kb / 1024).toFixed(2).padStart(9)} MB  ${r.id}`);
+          console.log(`\n== 因平台跳过未统计的可选原生包: ${skipped.length} 个 ==`);
+          for (const s of skipped) console.log(`  ${s.name}  <- ${s.parent}`);
 
-          // 估算 darwin-x64 增量：linux-x64 原生包与 darwin-x64 体积近似
-          const linuxX64 = rows.filter((r) => /(opentui-core-linux-x64|keyring-linux-x64-gnu)@/.test(r.id));
-          const darwinX64KB = linuxX64.reduce((s, r) => s + r.kb, 0);
-          console.log(`\n== 参照：linux-x64 原生包合计 ${(darwinX64KB / 1024).toFixed(1)} MB（darwin-x64 体积近似）`);
-          const srm = totalKB + cliDistKB - mapSize / 1024 - cutKB + darwinX64KB;
-          console.log(`\n=== macOS Intel 部署估算 ===`);
-          console.log(`约 ${(srm / 1024).toFixed(0)} MB`);
-
-          fs.writeFileSync(path.join(root, "..", "footprint.json"), JSON.stringify({ cliDistKB, mapSize, totalKB, cutKB, darwinX64KB, rows }, null, 1));
+          fs.writeFileSync(path.join(root, "..", "footprint.json"), JSON.stringify({ cliDistKB, mapSize, totalKB, wsKB, extKB, skipped, rows }, null, 1));
           JS
 
       - name: 上传测量结果
