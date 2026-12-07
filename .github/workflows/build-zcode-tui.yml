@@ -357,7 +357,8 @@ jobs:
           echo "== 版本: $ver =="
           outdir="$PWD/../out"
           mkdir -p "$outdir"
-          tar -czf "$outdir/zcode-tui-${ver}-darwin-x64.tar.gz" -C "$PWD/../stage" .
+          # 解压后得到顶层目录 zcode-tui/，便于与完整包（zcode/）区分
+          tar -czf "$outdir/zcode-tui-${ver}-darwin-x64.tar.gz" -C "$PWD/../stage/.." "$(basename "$PWD/../stage")"
           ( cd "$outdir" && shasum -a 256 "zcode-tui-${ver}-darwin-x64.tar.gz" > "zcode-tui-${ver}-darwin-x64.sha256" )
           ls -la "$outdir"
           cat "$outdir"/*.sha256
@@ -368,3 +369,28 @@ jobs:
           name: zcode-tui-darwin-x64-${{ github.run_number }}
           path: out/**
           if-no-files-found: error
+
+      - name: 发布到 GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF: ${{ github.event.inputs.upstream_ref }}
+        run: |
+          set -euo pipefail
+          ver=$(node -p "require('./zcode-src/package.json').version")
+          tag="zcode-tui-${ver}"
+          assets=(
+            "./out/zcode-tui-${ver}-darwin-x64.tar.gz"
+            "./out/zcode-tui-${ver}-darwin-x64.sha256"
+          )
+          if gh release view "$tag" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "$tag" --clobber --repo "${GITHUB_REPOSITORY}" "${assets[@]}"
+          else
+            gh release create "$tag" --repo "${GITHUB_REPOSITORY}" \
+              --title "ZCode TUI ${ver} (single-file CLI, macOS x86_64)" \
+              --notes "由 zai-org/ZCode@${REF:-v4.0.0} 构建的单文件纯 CLI（方案 A，不含 Desktop/Web）。
+自包含：zcode.cjs（已 minify）+ 裁剪后的 external 闭包（含 @zcode/tui、koffi、@napi-rs/keyring、darwin-x64 原生库）。
+已裁剪：所有 sourcemap、koffi 其他平台二进制、playwright-core、react-devtools-core、workspace 包的源码/测试/文档。
+不含 --browser-use=headless 能力（playwright-core 已移除）。" \
+              "${assets[@]}"
+          fi
+          echo "release: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${tag}"
