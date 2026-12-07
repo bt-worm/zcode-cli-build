@@ -257,3 +257,82 @@ provider=account:bigmodel-start-plan model=glm-5.4 reason=empty_model_response
 - Linux 构建机无法真实运行 darwin 二进制，workflow 中仅做结构性校验；**x64 真实运行验证请在 Mac Intel 上完成**。
 - 运行发行包需要 **Node.js 24.x**；通过 `.tar.gz` 解压并手动加入 PATH 的方式安装 Node 即可，无需官方 pkg。
 - 若首次启动报凭据存储不可用，优先执行第 4 节的钥匙串解锁命令。
+
+## 7. 单文件 CLI 产物（方案 A，不含 Desktop/Web）
+
+与第 1~6 节的完整包**并行存在**，二者互不影响：
+
+| 项目 | 完整包 | 单文件 CLI |
+|---|---|---|
+| Workflow | `build-zcode-cli.yml` | `build-zcode-tui.yml` |
+| Release | `zcode-cli-4.0.0` | `zcode-tui-4.0.0` |
+| 产物 | `zcode-4.0.0.tar.gz`（约 88.5 MB） | `zcode-tui-4.0.0-darwin-x64.tar.gz`（约 12.7 MB） |
+| 安装后占用 | 161.8 MB（实测） | 66.1 MB（实测） |
+| 包含 Web/server | 是 | **否** |
+| #1161 补丁 | 应用 | **不应用**（无 Web，无需） |
+
+### 构建方式
+
+```bash
+gh workflow run build-zcode-tui.yml --repo bt-worm/zcode-cli-build -f upstream_ref=v4.0.0
+```
+
+只执行 `pnpm --filter "@zcode/cli..." build`，并用 `build.mjs --desktop-agent` 以 minify 重建 `zcode.cjs`（无 sourcemap、保留函数名）。
+
+### 目录结构（解压后）
+
+```
+stage/
+├── zcode                      # 启动脚本：exec node lib/dist/zcode.cjs
+└── lib/
+    ├── dist/
+    │   ├── zcode.cjs          # 主程序（约 15.1 MB）
+    │   ├── provider/          # 内置 provider 配置
+    │   └── THIRD-PARTY-NOTICES.md
+    └── node_modules/          # external 闭包（74 个包）
+        ├── @zcode/tui/
+        ├── @mbears/opentui-core-darwin-x64/
+        ├── @napi-rs/keyring-darwin-x64/
+        ├── koffi/build/koffi/darwin_x64/koffi.node
+        └── react/ shiki/ web-tree-sitter/ zod/ ...
+```
+
+> `zcode.cjs` 与 `node_modules` **必须保持同级**（都在 `lib/`），否则会报
+> `Cannot find package '@zcode/tui'`。
+
+### 部署
+
+```bash
+shasum -a 256 -c zcode-tui-4.0.0-darwin-x64.sha256
+mkdir -p ~/.zcode-tui && tar -xzf zcode-tui-4.0.0-darwin-x64.tar.gz -C ~/.zcode-tui
+~/.zcode-tui/stage/zcode --version
+~/.zcode-tui/stage/zcode            # 启动 TUI
+ln -sf ~/.zcode-tui/stage/zcode /usr/local/bin/zcode-tui   # 可选
+```
+
+配置、会话、密钥仍使用 `~/.zcode/`，与完整包共用。需要 **Node.js ≥ 22**。
+
+### 功能取舍（与完整包对比）
+
+已确认**保留**：TUI 交互、代码高亮（shiki 全量语言）、tree-sitter 解析、
+动态工作流 AST 分析（typescript）、本地 MCP server、HTTP 客户端（undici）、
+钥匙串（keyring）、FFI（koffi）、`app-server` / `agent-server` 协议模式、
+`--prepare-storage`、plugin-host。
+
+已**舍弃**：
+
+| 舍弃项 | 影响场景 | 说明 |
+|---|---|---|
+| Web 前端（`web/`） | 浏览器图形界面 | CLI 4.0.0 本无 `--web` 入口 |
+| HTTP Server（`server/entry-http.js`） | 独立服务端、多端 Web 托管 | 仅完整包提供 |
+| SSH 远程（`ssh2`） | SSH 连接远程主机 | 只在 `packages/server` 使用 |
+| PTY 终端（`node-pty`） | 内置 shell 终端 | `@zcode/cli` 源码零引用 |
+| Headless 浏览器（`playwright-core`） | `--browser-use=headless` | 懒加载，缺失不影响普通启动 |
+| React DevTools（`react-devtools-core`） | React 调试 | tui/dist 零引用，无运行时影响 |
+| 所有 `*.map`、测试、文档、其他平台原生二进制 | — | 纯体积裁剪，无功能损失 |
+
+### 如需恢复某项能力
+
+- **headless 浏览器**：把 `playwright-core` 从 `build-zcode-tui.yml` 的 `PRUNE_EXTERNALS` 中移除后重新构建（+11 MB）。
+- **SSH / Web / PTY**：使用完整包 `zcode-cli-4.0.0`。
+- **进一步瘦身**：可裁剪 `@shikijs/langs`（9.9 MB）为常用语言子集。
