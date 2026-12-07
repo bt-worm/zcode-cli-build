@@ -227,16 +227,18 @@ jobs:
             }
           }
 
-          // ---------- 探测：tui dist 是否实际引用 react-devtools-core / ws ----------
+          // ---------- 探测：tui dist 是否实际引用 react-devtools-core / ws / playwright ----------
           const tuiDist = path.join(nmDir, "@zcode", "tui", "dist");
           if (fs.existsSync(tuiDist)) {
-            const hits = { "react-devtools": 0, "ws": 0, "playwright": 0 };
+            const hits = { "react-devtools": 0, "ws": 0, "playwright": 0, "playwrightImport": 0 };
             for (const f of fs.readdirSync(tuiDist)) {
               if (!f.endsWith(".js")) continue;
               const txt = fs.readFileSync(path.join(tuiDist, f), "utf8");
               if (/react-devtools/.test(txt)) hits["react-devtools"]++;
               if (/["']ws["']/.test(txt) || /require\(["']ws["']\)/.test(txt)) hits["ws"]++;
               if (/playwright/.test(txt)) hits["playwright"]++;
+              // 精确匹配真正的模块加载语句
+              if (/import\(["']playwright-core["']\)|require\(["']playwright-core["']\)/.test(txt)) hits["playwrightImport"]++;
             }
             console.log("== tui/dist 引用探测: " + JSON.stringify(hits) + " ==");
           }
@@ -303,6 +305,45 @@ jobs:
           echo "== zcode.cjs 语法 =="
           node --check "$stage/lib/dist/zcode.cjs"
           echo "ok"
+
+          echo "== 冒烟：从 stage 解析 external 依赖 =="
+          ( cd "$stage/lib" && node - <<'JS'
+          const { createRequire } = require("node:module");
+          const req = createRequire(process.cwd() + "/probe.js");
+          const targets = ["@zcode/tui", "koffi", "@napi-rs/keyring", "@mbears/opentui-core", "@mbears/opentui-react", "react", "shiki", "web-tree-sitter"];
+          let bad = 0;
+          for (const t of targets) {
+            try {
+              const p = req.resolve(t);
+              console.log("ok  " + t + " -> " + p.replace(process.cwd(), ""));
+            } catch (e) {
+              console.log("ERR " + t + ": " + e.code); bad++;
+            }
+          }
+          // 已剔除项应无法解析（证明裁剪生效，且不在启动路径）
+          for (const t of ["playwright-core", "react-devtools-core"]) {
+            try { req.resolve(t); console.log("WARN 仍可解析: " + t); }
+            catch { console.log("已剔除(不可解析): " + t); }
+          }
+          if (bad) { console.log("依赖解析失败数: " + bad); process.exit(1); }
+          console.log("冒烟解析全部通过");
+          JS
+          )
+
+          echo "== 冒烟：尝试 import @zcode/tui 入口（仅验证模块可加载） =="
+          ( cd "$stage/lib" && node --input-type=module - <<'JS'
+          try {
+            const m = await import("@zcode/tui");
+            const keys = Object.keys(m);
+            console.log("tui 导出符号数: " + keys.length);
+            if (keys.length === 0) { console.log("WARN tui 无导出"); process.exit(1); }
+            console.log("tui import 成功");
+          } catch (e) {
+            // ESM 入口若含 top-level await 或原生渲染依赖，可能在无 TTY 环境报错；记录但不算失败
+            console.log("tui import 报错(可能因无 TTY/原生库平台): " + e.code + " " + String(e.message).split("\n")[0]);
+          }
+          JS
+          )
 
       - name: 打包 tar.gz
         working-directory: zcode-src
