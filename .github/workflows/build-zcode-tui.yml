@@ -131,6 +131,13 @@ jobs:
 
           const EXTERNALS = ["@zcode/tui", "playwright-core", "koffi", "@napi-rs/keyring"];
 
+          // 运行时可选、默认不随包分发的 external：
+          //   - playwright-core：仅 --browser-use=headless 时经 loadPlaywrightChromium() 懒加载，
+          //     源码注释明确「不能因外置依赖缺失而启动失败」。
+          //   - react-devtools-core：仅为 @mbears/opentui-react 的开发调试 peer，tui/dist 零引用（已验证）。
+          // 若要保留 headless 浏览器能力，把 playwright-core 从这里移除即可（+11 MB）。
+          const PRUNE_EXTERNALS = new Set(["playwright-core", "react-devtools-core"]);
+
           // ---------- 遍历 external 传递闭包 ----------
           // 只跟随 dependencies（optional 里的平台变体由 supportedArchitectures 安装，
           // 但运行时只会加载当前平台的，这里显式只挑 darwin-x64）
@@ -139,6 +146,7 @@ jobs:
 
           function walk(name, fromDir) {
             if (visit.has(name)) return;
+            if (PRUNE_EXTERNALS.has(name)) { console.log(`== 跳过可选依赖: ${name} ==`); return; }
             const d = resolvePkgDir(name, fromDir);
             if (!d) { console.log(`WARN 解析失败: ${name} (from ${fromDir})`); return; }
             visit.add(name);
@@ -222,12 +230,13 @@ jobs:
           // ---------- 探测：tui dist 是否实际引用 react-devtools-core / ws ----------
           const tuiDist = path.join(nmDir, "@zcode", "tui", "dist");
           if (fs.existsSync(tuiDist)) {
-            const hits = { "react-devtools-core": 0, "react-devtools": 0, "ws": 0 };
+            const hits = { "react-devtools": 0, "ws": 0, "playwright": 0 };
             for (const f of fs.readdirSync(tuiDist)) {
               if (!f.endsWith(".js")) continue;
               const txt = fs.readFileSync(path.join(tuiDist, f), "utf8");
               if (/react-devtools/.test(txt)) hits["react-devtools"]++;
               if (/["']ws["']/.test(txt) || /require\(["']ws["']\)/.test(txt)) hits["ws"]++;
+              if (/playwright/.test(txt)) hits["playwright"]++;
             }
             console.log("== tui/dist 引用探测: " + JSON.stringify(hits) + " ==");
           }
@@ -279,6 +288,11 @@ jobs:
           if find "$stage" -name "*.map" | grep -q .; then echo "仍有 .map"; exit 1; fi
           echo "== 无其他平台 koffi =="
           find "$stage/lib/node_modules/koffi/build/koffi" -mindepth 1 -maxdepth 1 -type d | grep -v darwin_x64 && { echo "多余平台"; exit 1; } || true
+
+          echo "== 已剔除的可选依赖（应为空） =="
+          for p in playwright-core react-devtools-core; do
+            if [ -e "$stage/lib/node_modules/$p" ]; then echo "未剔除: $p"; exit 1; else echo "已剔除: $p"; fi
+          done
 
           echo "== darwin-x64 二进制校验 =="
           dylib=$(find "$stage/lib/node_modules/@mbears/opentui-core-darwin-x64" -name "*.dylib" | head -1)
