@@ -1,14 +1,8 @@
-name: Build ZCode TUI (single-file CLI, macOS x86_64)
+name: Build ZCode TUI
 
-# 方案 A：单文件 CLI。与 build-zcode-cli.yml（含 Desktop/Web 的完整包）并行存在。
-#
-# 差异：
-#   - 只跑 pnpm --filter "@zcode/cli..." build，产出 apps/zcode-cli/packages/cli/dist/zcode.cjs
-#   - 不应用 zai-org/feedback#1161 补丁（该补丁只针对 --web，本产物不含 Web）
-#   - zcode.cjs 重新以 minify 构建并丢弃 sourcemap
-#   - 随包携带 external 闭包（@zcode/tui、playwright-core、koffi、@napi-rs/keyring）
-#     及其传递依赖，并按 macOS Intel 裁剪：仅保留 darwin-x64 原生二进制
-#   - 删除一切非运行时文件（源码、tests、tsconfig、*.map、doc、Koffi 的其他平台 .node 等）
+# 方案 A 单文件 CLI（macOS x86_64），与 build-zcode-cli.yml 的完整包并行存在。
+# 只构建 @zcode/cli 闭包，不构建 Desktop/Web；不应用 feedback 1161 补丁。
+# zcode.cjs 以 minify 重建并去掉 sourcemap，随包携带裁剪后的 external 闭包。
 on:
   workflow_dispatch:
     inputs:
@@ -382,15 +376,19 @@ jobs:
             "./out/zcode-tui-${ver}-darwin-x64.tar.gz"
             "./out/zcode-tui-${ver}-darwin-x64.sha256"
           )
+          notes=$(cat <<EOF
+          由 zai-org/ZCode@${REF:-v4.0.0} 构建的单文件纯 CLI（方案 A，不含 Desktop/Web）。
+          自包含：zcode.cjs（已 minify）+ 裁剪后的 external 闭包（含 @zcode/tui、koffi、@napi-rs/keyring、darwin-x64 原生库）。
+          已裁剪：所有 sourcemap、koffi 其他平台二进制、playwright-core、react-devtools-core、workspace 包的源码/测试/文档。
+          不含 --browser-use=headless 能力（playwright-core 已移除）。
+          EOF
+          )
           if gh release view "$tag" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "$tag" --clobber --repo "${GITHUB_REPOSITORY}" "${assets[@]}"
           else
             gh release create "$tag" --repo "${GITHUB_REPOSITORY}" \
               --title "ZCode TUI ${ver} (single-file CLI, macOS x86_64)" \
-              --notes "由 zai-org/ZCode@${REF:-v4.0.0} 构建的单文件纯 CLI（方案 A，不含 Desktop/Web）。
-自包含：zcode.cjs（已 minify）+ 裁剪后的 external 闭包（含 @zcode/tui、koffi、@napi-rs/keyring、darwin-x64 原生库）。
-已裁剪：所有 sourcemap、koffi 其他平台二进制、playwright-core、react-devtools-core、workspace 包的源码/测试/文档。
-不含 --browser-use=headless 能力（playwright-core 已移除）。" \
+              --notes "$notes" \
               "${assets[@]}"
           fi
           echo "release: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${tag}"
