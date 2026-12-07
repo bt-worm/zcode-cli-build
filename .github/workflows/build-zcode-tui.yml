@@ -1,0 +1,311 @@
+name: Build ZCode TUI (single-file CLI, macOS x86_64)
+
+# 方案 A：单文件 CLI。与 build-zcode-cli.yml（含 Desktop/Web 的完整包）并行存在。
+#
+# 差异：
+#   - 只跑 pnpm --filter "@zcode/cli..." build，产出 apps/zcode-cli/packages/cli/dist/zcode.cjs
+#   - 不应用 zai-org/feedback#1161 补丁（该补丁只针对 --web，本产物不含 Web）
+#   - zcode.cjs 重新以 minify 构建并丢弃 sourcemap
+#   - 随包携带 external 闭包（@zcode/tui、playwright-core、koffi、@napi-rs/keyring）
+#     及其传递依赖，并按 macOS Intel 裁剪：仅保留 darwin-x64 原生二进制
+#   - 删除一切非运行时文件（源码、tests、tsconfig、*.map、doc、Koffi 的其他平台 .node 等）
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "上游 zai-org/ZCode 的分支或 tag"
+        required: false
+        default: v4.0.0
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM_REPO: https://github.com/zai-org/ZCode.git
+  NODE_VERSION: "24.14.0"
+  PNPM_VERSION: "10.33.2"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: 克隆官方源 ZCode
+        env:
+          REF: ${{ github.event.inputs.upstream_ref }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "${REF:-v4.0.0}" "$UPSTREAM_REPO" zcode-src
+          git -C zcode-src log -1 --format='%H %s'
+
+      - name: 安装 pnpm（corepack）
+        run: |
+          set -euo pipefail
+          corepack enable
+          corepack prepare "pnpm@${PNPM_VERSION}" --activate
+          pnpm --version
+
+      - name: 安装 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+          cache-dependency-path: zcode-src/pnpm-lock.yaml
+
+      - name: 安装依赖
+        working-directory: zcode-src
+        run: |
+          set -euo pipefail
+          # 上游 pnpm-workspace.yaml 的 supportedArchitectures 会同时安装 darwin/x64 原生可选包，
+          # 使 Linux runner 上也能得到 macOS Intel 所需的 .node / .dylib。
+          pnpm install --frozen-lockfile \
+            || { echo "install failed, retrying after cleanup"; rm -rf node_modules; pnpm install --frozen-lockfile; }
+          echo "== 诊断：darwin 原生包 =="
+          find node_modules -maxdepth 4 -type d -iname "*darwin*" | head -20 || true
+
+      - name: 构建 CLI 闭包
+        working-directory: zcode-src
+        run: |
+          set -euo pipefail
+          # 只构建 @zcode/cli 及其 workspace 依赖；不构建 Desktop 与 Web。
+          pnpm --filter "@zcode/cli..." build
+          echo "== zcode.cjs =="
+          ls -la apps/zcode-cli/packages/cli/dist/
+          node apps/zcode-cli/packages/cli/dist/zcode.cjs --version
+
+      - name: 压缩重建 zcode.cjs（无 sourcemap）
+        working-directory: zcode-src
+        run: |
+          set -euo pipefail
+          # 正式发行构建：--desktop-agent 会启用 minify 且不保留 sourcemap。
+          # 该模式 keepNames=true，保留函数/类名，避免依赖 name 的诊断逻辑被压坏。
+          node apps/zcode-cli/packages/cli/scripts/build.mjs --desktop-agent 2>&1 | tail -20
+          ls -la apps/zcode-cli/packages/cli/dist/
+          test ! -e apps/zcode-cli/packages/cli/dist/zcode.cjs.map || { echo "sourcemap 仍存在"; exit 1; }
+
+      - name: 组装自包含发行目录
+        working-directory: zcode-src
+        run: |
+          set -euo pipefail
+          node - <<'JS'
+          const { execSync } = require("node:child_process");
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const { createRequire } = require("node:module");
+
+          const root = process.cwd();
+          const cliPkgDir = path.join(root, "apps/zcode-cli/packages/cli");
+          const cliDist = path.join(cliPkgDir, "dist");
+          const stage = path.join(root, "..", "stage");          // 发行根
+          const libDir = path.join(stage, "lib");
+          const nmDir = path.join(libDir, "node_modules");
+
+          fs.rmSync(stage, { recursive: true, force: true });
+          fs.mkdirSync(nmDir, { recursive: true });
+
+          // ---------- 解析 ----------
+          function resolvePkgDir(spec, fromDir) {
+            let dir = fromDir;
+            for (;;) {
+              const cand = path.join(dir, "node_modules", spec);
+              if (fs.existsSync(path.join(cand, "package.json"))) return fs.realpathSync(cand);
+              const parent = path.dirname(dir);
+              if (parent === dir) break;
+              dir = parent;
+            }
+            const req = createRequire(path.join(fromDir, "__resolver__.js"));
+            let entry = null;
+            try { entry = req.resolve(spec); } catch {}
+            if (!entry) return null;
+            let cur = path.dirname(entry);
+            for (;;) {
+              const pj = path.join(cur, "package.json");
+              if (fs.existsSync(pj)) return fs.realpathSync(cur);
+              const parent = path.dirname(cur);
+              if (parent === cur) break;
+              cur = parent;
+            }
+            return null;
+          }
+
+          const EXTERNALS = ["@zcode/tui", "playwright-core", "koffi", "@napi-rs/keyring"];
+
+          // ---------- 遍历 external 传递闭包 ----------
+          // 只跟随 dependencies（optional 里的平台变体由 supportedArchitectures 安装，
+          // 但运行时只会加载当前平台的，这里显式只挑 darwin-x64）
+          const want = new Map();  // name -> realDir
+          const visit = new Set();
+
+          function walk(name, fromDir) {
+            if (visit.has(name)) return;
+            const d = resolvePkgDir(name, fromDir);
+            if (!d) { console.log(`WARN 解析失败: ${name} (from ${fromDir})`); return; }
+            visit.add(name);
+            want.set(name, d);
+            let meta;
+            try { meta = JSON.parse(fs.readFileSync(path.join(d, "package.json"), "utf8")); } catch { return; }
+            for (const n of Object.keys(meta.dependencies || {})) walk(n, d);
+            // 平台原生可选包：只保留 darwin-x64，其余丢弃
+            for (const n of Object.keys(meta.optionalDependencies || {})) {
+              if (/(darwin|win32|linux|freebsd|android|openbsd)-(arm64|arm|x64|ia32|gnueabihf|musl|gnu|ppc64|loong64|riscv64|ia32)/.test(n)) {
+                if (!/darwin-x64/.test(n)) continue;
+                walk(n, d);
+              } else {
+                // 非平台 shaped 的 optional（如 unsafe-pointer）按依赖照收集
+                walk(n, d);
+              }
+            }
+          }
+          for (const e of EXTERNALS) walk(e, cliPkgDir);
+
+          console.log(`== 闭包收集: ${want.size} 个包 ==`);
+
+          // ---------- 复制：只保留运行时文件 ----------
+          // 保守原则：只删「明确非运行时」的类别，未知文件一律保留，避免运行时缺失。
+          const SKIP_DIR = new Set(["test", "tests", "__tests__", "doc", "docs", "example", "examples",
+            "bench", "benchmark", "benchmarks", "coverage", ".github", ".circleci", ".vscode"]);
+          // 仅裁掉构建/开发期源码与 sourcemap；.d.ts 需保留（package.json types 引用）
+          const NON_RUNTIME_EXT = /\.(ts|tsx|map|flow|coffee|py|cc|cpp|h|hpp|c)$/i;
+
+          let copied = 0;
+          for (const [name, srcDir] of want) {
+            const dst = path.join(nmDir, name);
+            // 使用 filter 精确控制内容，避免拷贝源码/测试/文档
+            fs.cpSync(srcDir, dst, {
+              recursive: true,
+              dereference: true,
+              filter: (src) => {
+                const rel = path.relative(srcDir, src);
+                if (!rel) return true;
+                const parts = rel.split(path.sep);
+                if (parts.some((p) => SKIP_DIR.has(p))) return false;
+                const base = parts[parts.length - 1];
+                // declaration 文件保留（package.json types 引用），其余 .ts 源码不保留
+                if (/\.d\.(ts|mts|cts)$/.test(base)) return true;
+                if (NON_RUNTIME_EXT.test(base)) return false;
+                return true;
+              },
+            });
+            copied++;
+          }
+          console.log(`== 已复制 ${copied} 个包 ==`);
+          const duS = (p) => { try { return execSync(`du -sk ${JSON.stringify(p)}`).toString().trim().split(/\s+/)[0]; } catch { return "0"; } };
+          console.log(`== [裁剪前] stage 总大小: ${duS(stage)} KB ==`);
+
+          // ---------- koffi：只保留 darwin_x64 ----------
+          const koffiRoot = path.join(nmDir, "koffi");
+          const koffiBuild = path.join(koffiRoot, "build", "koffi");
+          if (fs.existsSync(koffiBuild)) {
+            for (const plat of fs.readdirSync(koffiBuild)) {
+              if (plat !== "darwin_x64") fs.rmSync(path.join(koffiBuild, plat), { recursive: true, force: true });
+            }
+            console.log("== koffi 已裁剪到 darwin_x64 ==");
+          }
+          // koffi 的 index.js 只 require build/koffi/<triplet>/koffi.node，
+          // 其余均为构建期 C++ 源码、头文件、文档：运行时全部不需要。
+          for (const p of ["src", "doc", "vendor", "lib", "CHANGELOG.md", "README.md"]) {
+            fs.rmSync(path.join(koffiRoot, p), { recursive: true, force: true });
+          }
+          console.log("== koffi 保留: " + fs.readdirSync(koffiRoot).join(", ") + " ==");
+
+          // ---------- workspace @zcode/* 只保留 dist ----------
+          for (const [name, srcDir] of want) {
+            if (!name.startsWith("@zcode/")) continue;
+            const dst = path.join(nmDir, name);
+            for (const ent of fs.readdirSync(dst)) {
+              if (ent === "dist" || ent === "package.json") continue;
+              fs.rmSync(path.join(dst, ent), { recursive: true, force: true });
+            }
+          }
+
+          // ---------- 探测：tui dist 是否实际引用 react-devtools-core / ws ----------
+          const tuiDist = path.join(nmDir, "@zcode", "tui", "dist");
+          if (fs.existsSync(tuiDist)) {
+            const hits = { "react-devtools-core": 0, "react-devtools": 0, "ws": 0 };
+            for (const f of fs.readdirSync(tuiDist)) {
+              if (!f.endsWith(".js")) continue;
+              const txt = fs.readFileSync(path.join(tuiDist, f), "utf8");
+              if (/react-devtools/.test(txt)) hits["react-devtools"]++;
+              if (/["']ws["']/.test(txt) || /require\(["']ws["']\)/.test(txt)) hits["ws"]++;
+            }
+            console.log("== tui/dist 引用探测: " + JSON.stringify(hits) + " ==");
+          }
+
+          // ---------- CLI 产物 ----------
+          fs.mkdirSync(libDir, { recursive: true });
+          fs.cpSync(cliDist, path.join(libDir, "dist"), { recursive: true, filter: (s) => !s.endsWith(".map") });
+          // 顶层可执行入口
+          fs.writeFileSync(path.join(stage, "zcode"), [
+            "#!/bin/sh",
+            'SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)',
+            'exec node "$SELF_DIR/lib/dist/zcode.cjs" "$@"',
+            "",
+          ].join("\n"), { mode: 0o755 });
+
+          // ---------- 删除所有 sourcemap ----------
+          execSync(`find ${JSON.stringify(stage)} -name "*.map" -type f -delete || true`);
+
+          console.log(`== [裁剪后] stage 总大小: ${duS(stage)} KB ==`);
+          console.log(`== [裁剪后] node_modules: ${duS(nmDir)} KB ==`);
+          for (const [name] of [...want].sort()) {
+            const k = parseInt(duS(path.join(nmDir, name)));
+            if (k > 300) console.log(`   ${String((k / 1024).toFixed(2)).padStart(8)} MB  ${name}`);
+          }
+          console.log("== 组装完成 ==");
+          JS
+
+      - name: 校验并测量发行目录
+        working-directory: zcode-src
+        run: |
+          set -euo pipefail
+          stage="$PWD/../stage"
+          echo "== 结构 =="
+          find "$stage" -maxdepth 3 -type f | sort | head -40
+          echo "== 体积 =="
+          du -sh "$stage"
+          du -sh "$stage"/lib/node_modules/* 2>/dev/null | sort -h | tail -20
+          du -sh "$stage"/lib/dist
+
+          echo "== 必需文件 =="
+          test -f "$stage/lib/dist/zcode.cjs" || { echo "missing zcode.cjs"; exit 1; }
+          test -f "$stage/lib/dist/THIRD-PARTY-NOTICES.md" || echo "WARN 无 THIRD-PARTY-NOTICES.md"
+          test -d "$stage/lib/node_modules/@zcode/tui" || { echo "missing @zcode/tui"; exit 1; }
+          test -d "$stage/lib/node_modules/@mbears/opentui-core-darwin-x64" || { echo "missing opentui darwin-x64"; exit 1; }
+          test -d "$stage/lib/node_modules/@napi-rs/keyring-darwin-x64" || { echo "missing keyring darwin-x64"; exit 1; }
+          test -f "$stage/lib/node_modules/koffi/build/koffi/darwin_x64/koffi.node" || { echo "missing koffi darwin_x64"; exit 1; }
+
+          echo "== 无 sourcemap 残留 =="
+          if find "$stage" -name "*.map" | grep -q .; then echo "仍有 .map"; exit 1; fi
+          echo "== 无其他平台 koffi =="
+          find "$stage/lib/node_modules/koffi/build/koffi" -mindepth 1 -maxdepth 1 -type d | grep -v darwin_x64 && { echo "多余平台"; exit 1; } || true
+
+          echo "== darwin-x64 二进制校验 =="
+          dylib=$(find "$stage/lib/node_modules/@mbears/opentui-core-darwin-x64" -name "*.dylib" | head -1)
+          test -n "$dylib" || { echo "missing opentui dylib"; exit 1; }
+          file "$dylib" || true
+          echo "== koffi darwin_x64 二进制 =="
+          file "$stage/lib/node_modules/koffi/build/koffi/darwin_x64/koffi.node" || true
+          echo "== zcode.cjs 语法 =="
+          node --check "$stage/lib/dist/zcode.cjs"
+          echo "ok"
+
+      - name: 打包 tar.gz
+        working-directory: zcode-src
+        run: |
+          set -euo pipefail
+          ver=$(node -p "require('./package.json').version")
+          echo "== 版本: $ver =="
+          outdir="$PWD/../out"
+          mkdir -p "$outdir"
+          tar -czf "$outdir/zcode-tui-${ver}-darwin-x64.tar.gz" -C "$PWD/../stage" .
+          ( cd "$outdir" && shasum -a 256 "zcode-tui-${ver}-darwin-x64.tar.gz" > "zcode-tui-${ver}-darwin-x64.sha256" )
+          ls -la "$outdir"
+          cat "$outdir"/*.sha256
+
+      - name: 上传 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zcode-tui-darwin-x64-${{ github.run_number }}
+          path: out/**
+          if-no-files-found: error
