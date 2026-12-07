@@ -54,7 +54,9 @@ jobs:
           echo "== cli dist =="
           ls -la apps/zcode-cli/packages/cli/dist/
           echo "== tui dist =="
-          ls -la apps/zcode-cli/packages/tui/dist/ | head
+          ls -la apps/zcode-cli/packages/tui/dist/ | head -n 25 || true
+          echo "== provider 目录 =="
+          du -sh apps/zcode-cli/packages/cli/dist/provider
           node apps/zcode-cli/packages/cli/dist/zcode.cjs --version || true
 
       - name: 测量运行时闭包占用
