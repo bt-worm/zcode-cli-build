@@ -310,7 +310,8 @@ jobs:
           ( cd "$stage/lib" && node - <<'JS'
           const { createRequire } = require("node:module");
           const req = createRequire(process.cwd() + "/probe.js");
-          const targets = ["@zcode/tui", "koffi", "@napi-rs/keyring", "@mbears/opentui-core", "@mbears/opentui-react", "react", "shiki", "web-tree-sitter"];
+          // 这些都是 CJS 或双格式包，可用 require.resolve
+          const targets = ["koffi", "@napi-rs/keyring", "@mbears/opentui-core", "@mbears/opentui-react", "react", "shiki", "web-tree-sitter", "zod"];
           let bad = 0;
           for (const t of targets) {
             try {
@@ -320,18 +321,21 @@ jobs:
               console.log("ERR " + t + ": " + e.code); bad++;
             }
           }
-          // 已剔除项应无法解析（证明裁剪生效，且不在启动路径）
+          // 已剔除项应无法解析（证明裁剪生效）
           for (const t of ["playwright-core", "react-devtools-core"]) {
             try { req.resolve(t); console.log("WARN 仍可解析: " + t); }
             catch { console.log("已剔除(不可解析): " + t); }
           }
-          if (bad) { console.log("依赖解析失败数: " + bad); process.exit(1); }
-          console.log("冒烟解析全部通过");
+          if (bad) { console.log("CJS 依赖解析失败数: " + bad); process.exit(1); }
+          console.log("CJS 依赖解析全部通过");
           JS
           )
 
-          echo "== 冒烟：尝试 import @zcode/tui 入口（仅验证模块可加载） =="
+          echo "== 冒烟：按 ESM import 解析 @zcode/tui（与 zcode.cjs 的 await import 一致） =="
           ( cd "$stage/lib" && node --input-type=module - <<'JS'
+          // import.meta.resolve 按 ESM/exports 的 import 条件解析，与 zcode.cjs 的 await import 一致
+          const resolved = import.meta.resolve("@zcode/tui");
+          console.log("tui 入口 -> " + resolved.replace("file://" + process.cwd(), ""));
           try {
             const m = await import("@zcode/tui");
             const keys = Object.keys(m);
@@ -340,7 +344,7 @@ jobs:
             console.log("tui import 成功");
           } catch (e) {
             // ESM 入口若含 top-level await 或原生渲染依赖，可能在无 TTY 环境报错；记录但不算失败
-            console.log("tui import 报错(可能因无 TTY/原生库平台): " + e.code + " " + String(e.message).split("\n")[0]);
+            console.log("tui import 报错(可能因无 TTY/原生库平台): " + (e.code || "") + " " + String(e.message).split("\n")[0]);
           }
           JS
           )
