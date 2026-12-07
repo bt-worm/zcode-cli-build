@@ -82,8 +82,17 @@ jobs:
           const fmt = (kb) => (kb / 1024).toFixed(2).padStart(9) + " MB";
 
           // ---------- 解析 ----------
-          // 不依赖 x/package.json（可能被 exports 拦），走入口再向上找 package.json
+          // 1) 先直接探测 node_modules 目录（绕过 exports 对 ./package.json 的限制）
+          // 2) 再走入口解析后向上找 package.json
           function resolvePkgDir(spec, fromDir) {
+            let dir = fromDir;
+            for (;;) {
+              const cand = path.join(dir, "node_modules", spec);
+              if (fs.existsSync(path.join(cand, "package.json"))) return fs.realpathSync(cand);
+              const parent = path.dirname(dir);
+              if (parent === dir) break;
+              dir = parent;
+            }
             const req = createRequire(path.join(fromDir, "__resolver__.js"));
             let entry = null;
             try { entry = req.resolve(spec); } catch {}
@@ -141,6 +150,9 @@ jobs:
           }
 
           walk(cliPkgDir, "cli");
+          // 显式起点：workspace 内的 tui 可能未被软链到 cli/node_modules，直接按路径加入
+          const tuiDir = path.join(root, "apps/zcode-cli/packages/tui");
+          if (fs.existsSync(path.join(tuiDir, "package.json"))) walk(tuiDir, "external:@zcode/tui");
           const externals = ["@zcode/tui", "playwright-core", "koffi", "@napi-rs/keyring"];
           console.log("== external 解析 ==");
           for (const name of externals) {
@@ -245,6 +257,7 @@ jobs:
           for (const name of externals) {
             let d = null;
             try { d = resolvePkgDir(name, cliPkgDir); } catch {}
+            if (!d && name === "@zcode/tui" && fs.existsSync(path.join(tuiDir, "package.json"))) d = tuiDir;
             if (d) copyPkg(d, name);
           }
 
@@ -265,6 +278,7 @@ jobs:
           for (const name of externals) {
             let d = null;
             try { d = resolvePkgDir(name, cliPkgDir); } catch {}
+            if (!d && name === "@zcode/tui" && fs.existsSync(path.join(tuiDir, "package.json"))) d = tuiDir;
             if (d) flatten(d);
           }
 
