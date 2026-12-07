@@ -88,7 +88,7 @@ jobs:
 
           const seen = new Map();      // realdir -> id
           const origin = new Map();    // id -> 来源
-          const isLinux = () => true;  // runner 为 linux-x64
+          const skipped = [];          // 因平台跳过
 
           // 平台原生可选包过滤：只保留本平台
           function keepOptional(name) {
@@ -100,10 +100,37 @@ jobs:
           }
 
           // 解析一个 spec 到真实包目录，从 fromDir 出发（Node 解析规则）
+          // 注意：很多包在 exports 里不导出 ./package.json，不能直接 resolve "x/package.json"
           function resolvePkgDir(spec, fromDir) {
             const req = createRequire(path.join(fromDir, "__resolver__.js"));
-            const p = req.resolve(spec + "/package.json");
-            return fs.realpathSync(path.dirname(p));
+            let entry = null;
+            try { entry = req.resolve(spec); } catch {}
+            if (!entry) {
+              // 回退：走 node_modules 目录定位
+              let dir = fromDir;
+              for (;;) {
+                const cand = path.join(dir, "node_modules", spec);
+                if (fs.existsSync(path.join(cand, "package.json"))) return fs.realpathSync(cand);
+                const parent = path.dirname(dir);
+                if (parent === dir) return null;
+                dir = parent;
+              }
+            }
+            // 从入口文件向上找最近的 package.json
+            let cur = path.dirname(entry);
+            for (;;) {
+              const pj = path.join(cur, "package.json");
+              if (fs.existsSync(pj)) {
+                try {
+                  const m = JSON.parse(fs.readFileSync(pj, "utf8"));
+                  if (m.name === spec || m.name) return fs.realpathSync(cur);
+                } catch {}
+              }
+              const parent = path.dirname(cur);
+              if (parent === cur) break;
+              cur = parent;
+            }
+            return null;
           }
 
           function walk(pkgDir, tag) {
@@ -133,7 +160,6 @@ jobs:
               walk(d, `opt:${id}`);
             }
           }
-          const skipped = [];
 
           // 起点 1：CLI 自身包目录（其 node_modules 才是真实解析起点）
           walk(cliPkgDir, "cli");
@@ -151,15 +177,38 @@ jobs:
           const rows = [];
           let totalKB = 0;
           for (const [dir, id] of seen) {
-            const k = kb(dir);
+            // workspace 包只统计 dist 产物（部署时只需要 dist，不含源码与 .map）
+            let target = dir;
+            let k;
+            if (/^(@zcode\/|debug@)/.test(id)) {
+              const distDir = path.join(dir, "dist");
+              const hasDist = fs.existsSync(distDir);
+              k = hasDist ? kb(distDir) : kb(dir);
+              // dist 内的 sourcemap 剔除
+              let mapKB = 0;
+              if (hasDist) {
+                try {
+                  const du = execSync(`find ${JSON.stringify(distDir)} -name "*.map" -type f -exec du -k {} + || true`).toString();
+                  for (const line of du.split("\n")) {
+                    const n = parseInt(line.trim().split(/\s+/)[0]);
+                    if (!isNaN(n)) mapKB += n;
+                  }
+                } catch {}
+              }
+              k = Math.max(0, k - mapKB);
+              rows.push({ id, kb: k, dir: target, origin: origin.get(id), mode: `dist(no map)${mapKB ? ` -${(mapKB / 1024).toFixed(1)}MB map` : ""}` });
+              totalKB += k;
+              continue;
+            }
+            k = kb(dir);
             totalKB += k;
-            rows.push({ id, kb: k, dir, origin: origin.get(id) });
+            rows.push({ id, kb: k, dir: target, origin: origin.get(id), mode: "full" });
           }
           rows.sort((a, b) => b.kb - a.kb);
 
           console.log(`\n== 运行时可达包: ${rows.length} 个，合计 ${(totalKB / 1024).toFixed(1)} MB ==`);
           console.log("\n== 全部包（按体积降序）==");
-          for (const r of rows) console.log(`${(r.kb / 1024).toFixed(3).padStart(10)} MB  ${r.id}`);
+          for (const r of rows) console.log(`${(r.kb / 1024).toFixed(3).padStart(10)} MB  ${r.id}  [${r.mode}]`);
 
           // CLI dist 明细
           const cliDist = path.join(cliPkgDir, "dist");
