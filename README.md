@@ -262,22 +262,33 @@ provider=account:bigmodel-start-plan model=glm-5.4 reason=empty_model_response
 
 与第 1~6 节的完整包**并行存在**，二者互不影响：
 
-| 项目 | 完整包 | 单文件 CLI |
-|---|---|---|
-| Workflow | `build-zcode-cli.yml` | `build-zcode-tui.yml` |
-| Release | `zcode-cli-4.0.0` | `zcode-tui-4.0.0` |
-| 产物 | `zcode-4.0.0.tar.gz`（约 88.5 MB） | `zcode-tui-4.0.0-darwin-x64.tar.gz`（约 12.7 MB） |
-| 安装后占用 | 161.8 MB（实测） | 66.1 MB（实测） |
-| 包含 Web/server | 是 | **否** |
-| #1161 补丁 | 应用 | **不应用**（无 Web，无需） |
+| 项目 | 完整包 | 单文件 CLI（4.0.0） | 单文件 CLI（4.2.0） |
+|---|---|---|---|
+| Workflow | `build-zcode-cli.yml` | `build-zcode-tui.yml` | `build-zcode-tui.yml` |
+| Release | `zcode-cli-4.0.0` | `zcode-tui-4.0.0` | **`zcode-tui-4.2.0`** |
+| 产物 | `zcode-4.0.0.tar.gz`（约 88.5 MB） | `zcode-tui-4.0.0-darwin-x64.tar.gz`（约 12.7 MB） | **`zcode-tui-4.2.0-darwin-x64.tar.gz`（约 15.3 MB）** |
+| 安装后占用 | 161.8 MB（实测） | 66.1 MB（实测） | **79.4 MB（实测）** |
+| external 包数 | — | 74 | 75 |
+| 包含 Web/server | 是 | 否 | 否 |
+| #1161 补丁 | 应用 | 不应用（无 Web，无需） | 不应用（无 Web，无需） |
+| headless 浏览器 | 是（含 `playwright-core`） | 否 | **是（已恢复）** |
+
+> **v4.2.0 相对 v4.0.0 变化**：上游 `main` 同步到 v4.2.0（提交 `82a618d43999f50b22115cfba5d602ec2c6b9e8b`，上游未打 tag / 未发 Release），
+> 并**恢复 `--browser-use=headless`**：`playwright-core@1.59.1` 随包分发，不再被裁剪。
 
 ### 构建方式
 
 ```bash
+# v4.2.0（当前）：上游未打 tag，用完整提交 SHA 锁定
+gh workflow run build-zcode-tui.yml --repo bt-worm/zcode-cli-build \
+  -f upstream_ref=82a618d43999f50b22115cfba5d602ec2c6b9e8b
+
+# 历史版本 v4.0.0
 gh workflow run build-zcode-tui.yml --repo bt-worm/zcode-cli-build -f upstream_ref=v4.0.0
 ```
 
 只执行 `pnpm --filter "@zcode/cli..." build`，并用 `build.mjs --desktop-agent` 以 minify 重建 `zcode.cjs`（无 sourcemap、保留函数名）。
+workflow 克隆步骤先 `fetch` 上游 `main` 与 tags 再 `checkout --detach <ref>`（`git fetch` 不接受短 SHA）。
 
 ### 目录结构（解压后）
 
@@ -286,14 +297,15 @@ stage/
 ├── zcode                      # 启动脚本：exec node lib/dist/zcode.cjs
 └── lib/
     ├── dist/
-    │   ├── zcode.cjs          # 主程序（约 15.1 MB）
+    │   ├── zcode.cjs          # 主程序（v4.2.0 约 15.1 MB，minify）
     │   ├── provider/          # 内置 provider 配置
     │   └── THIRD-PARTY-NOTICES.md
-    └── node_modules/          # external 闭包（74 个包）
+    └── node_modules/          # external 闭包（v4.2.0 共 75 个包）
         ├── @zcode/tui/
         ├── @mbears/opentui-core-darwin-x64/
         ├── @napi-rs/keyring-darwin-x64/
         ├── koffi/build/koffi/darwin_x64/koffi.node
+        ├── playwright-core/   # v4.2.0 恢复（1.59.1，完整保留）
         └── react/ shiki/ web-tree-sitter/ zod/ ...
 ```
 
@@ -303,21 +315,35 @@ stage/
 ### 部署
 
 ```bash
-shasum -a 256 -c zcode-tui-4.0.0-darwin-x64.sha256
-mkdir -p ~/.zcode-tui && tar -xzf zcode-tui-4.0.0-darwin-x64.tar.gz -C ~/.zcode-tui
+shasum -a 256 -c zcode-tui-4.2.0-darwin-x64.sha256
+mkdir -p ~/.zcode-tui && tar -xzf zcode-tui-4.2.0-darwin-x64.tar.gz -C ~/.zcode-tui
 ~/.zcode-tui/stage/zcode --version
 ~/.zcode-tui/stage/zcode            # 启动 TUI
 ln -sf ~/.zcode-tui/stage/zcode /usr/local/bin/zcode-tui   # 可选
 ```
 
-配置、会话、密钥仍使用 `~/.zcode/`，与完整包共用。需要 **Node.js ≥ 22**。
+配置、会话、密钥仍使用 `~/.zcode/`（`cli/` 存会话/日志/记忆/插件，`v2/` 存凭据/provider/遥测），与完整包共用。需要 **Node.js ≥ 22**。
 
 ### 功能取舍（与完整包对比）
 
 已确认**保留**：TUI 交互、代码高亮（shiki 全量语言）、tree-sitter 解析、
 动态工作流 AST 分析（typescript）、本地 MCP server、HTTP 客户端（undici）、
 钥匙串（keyring）、FFI（koffi）、`app-server` / `agent-server` 协议模式、
-`--prepare-storage`、plugin-host。
+`--prepare-storage`、plugin-host、**headless 浏览器（`playwright-core@1.59.1`）**。
+
+**headless 浏览器的使用前提**：
+
+- 本包**不打包浏览器内核**，运行时探测**本机已安装**的 Chrome/Chromium/Edge：
+  `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`、
+  `/Applications/Chromium.app/Contents/MacOS/Chromium`、
+  `/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge`。
+  也可用 `--browser-executable <绝对路径>` 显式指定。
+- `--browser-use=headless` 只能配合 `-p/--prompt`、`--target` 或 TUI 使用。
+- 浏览器登录态默认在 `~/.zcode/cli/browser-state.json`，可用 `--browser-state <path>` / `--no-browser-state`（均仅 headless 下可用）。
+- 验证命令：
+  ```bash
+  ~/.zcode-tui/stage/zcode -p "open https://www.baidu.com , and tell me the title of the webpage" --browser-use=headless
+  ```
 
 已**舍弃**：
 
@@ -325,14 +351,37 @@ ln -sf ~/.zcode-tui/stage/zcode /usr/local/bin/zcode-tui   # 可选
 |---|---|---|
 | Web 前端（`web/`） | 浏览器图形界面 | CLI 4.0.0 本无 `--web` 入口 |
 | HTTP Server（`server/entry-http.js`） | 独立服务端、多端 Web 托管 | 仅完整包提供 |
-| SSH 远程（`ssh2`） | SSH 连接远程主机 | 只在 `packages/server` 使用 |
+| SSH 远程（`ssh2`） | SSH 连接远程主机 | 只在 `packages/server` 使用，CLI 架构无入口 |
 | PTY 终端（`node-pty`） | 内置 shell 终端 | `@zcode/cli` 源码零引用 |
-| Headless 浏览器（`playwright-core`） | `--browser-use=headless` | 懒加载，缺失不影响普通启动 |
+| Browser Use 官方插件（`@zcode/browser-use-plugin` + `@zcode/node-repl-host`） | 模型调用 `browser_navigate` 等 node_repl 工具 | 方案 1 未纳入（需方案 2） |
 | React DevTools（`react-devtools-core`） | React 调试 | tui/dist 零引用，无运行时影响 |
 | 所有 `*.map`、测试、文档、其他平台原生二进制 | — | 纯体积裁剪，无功能损失 |
 
+#### 关于「headless 运行时」与「Browser Use 插件」的区别
+
+- **headless 运行时**（已恢复）：`playwright-core` + `createManagedCdpBrowserRuntime`，
+  由 `--browser-use=headless` 启用，zcode 内部可启动并控制浏览器。已实测通过。
+- **Browser Use 插件**（未纳入）：模型可见的 `node_repl` 工具（如 `mcp__node_repl__js`），
+  依赖 `@zcode/browser-use-plugin` 的 `dist`/`skills`/`docs` 与 `@zcode/node-repl-host` 的
+  `dist/mcp/server.js`，属于**方案 2** 的范围。
+
 ### 如需恢复某项能力
 
-- **headless 浏览器**：把 `playwright-core` 从 `build-zcode-tui.yml` 的 `PRUNE_EXTERNALS` 中移除后重新构建（+11 MB）。
+- **Browser Use 插件（模型级浏览器工具）**：走方案 2，把两个插件包资产并入发行包（估算 +10~15 MB，见下）。
 - **SSH / Web / PTY**：使用完整包 `zcode-cli-4.0.0`。
 - **进一步瘦身**：可裁剪 `@shikijs/langs`（9.9 MB）为常用语言子集。
+
+### 附：接入 Browser Use 插件的磁盘增量估算（方案 2）
+
+以下为按源码与 npm 元数据**估算**，未经实构建（仅供决策参考）：
+
+| 组成 | 估算 | 说明 |
+|---|---|---|
+| `@zcode/browser-use-plugin` 资产（`dist`/`skills`/`docs`/`plugin.json`） | ~0.2–1 MB | 源码仅 1 个 `src/browser-client.ts`，构建为单个 `scripts/browser-client.mjs`；docs 是 md/json |
+| `@zcode/node-repl-host`（`dist/mcp/server.js`） | ~0.5–2 MB | esbuild 单文件 bundle，15 个 src 文件内联 |
+| `@modelcontextprotocol/server@2.0.0`（+ `@modelcontextprotocol/core`） | ~2–6 MB | npm `unpackedSize` 合计约 6.3 MB；若已被 bundle 内联则可能不需要单独装 |
+| 可能新增的运行时包（按需） | 0–5 MB | 取决于 `node-repl-host` bundle 是否 external 了 `sharp`/`zod` 等（`sharp` 为 external，但 CLI 路径未必触发） |
+
+**合计估算：约 +10–15 MB 解压后占用，tar.gz 约增 3–5 MB。**
+接入后还需处理：插件注册/启用流程、`plugin.json` 版本匹配、`runtimeFeatures.browserUse` 注入，
+属于比方案 1 更复杂的改造，建议在方案 1 稳定后再评估。
