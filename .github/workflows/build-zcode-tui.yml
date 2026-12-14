@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       upstream_ref:
-        description: "上游 zai-org/ZCode 的分支或 tag"
+        description: "上游 zai-org/ZCode 的分支、tag 或提交 SHA（v4.2.0 未打 tag，默认锁提交）"
         required: false
-        default: v4.0.0
+        default: 82a618d
 
 permissions:
   contents: write
@@ -30,7 +30,17 @@ jobs:
           REF: ${{ github.event.inputs.upstream_ref }}
         run: |
           set -euo pipefail
-          git clone --depth 1 --branch "${REF:-v4.0.0}" "$UPSTREAM_REPO" zcode-src
+          ref="${REF:-82a618d}"
+          # 上游 v4.2.0 只有 main 上的同步提交、尚无 tag，因此优先按 ref 直接 fetch
+          # （对提交 SHA、分支、tag 都有效），layout=separate-git-dir 仅为显式化。
+          git init zcode-src
+          git -C zcode-src remote add origin "$UPSTREAM_REPO"
+          if ! git -C zcode-src fetch --depth 1 origin "$ref"; then
+            echo "按 ref 直接 fetch 失败，回退为全量 fetch 后 checkout $ref"
+            git -C zcode-src fetch --depth 50 origin
+            git -C zcode-src fetch --depth 50 origin "$ref" || true
+          fi
+          git -C zcode-src checkout --detach FETCH_HEAD
           git -C zcode-src log -1 --format='%H %s'
 
       - name: 安装 pnpm（corepack）
@@ -126,11 +136,10 @@ jobs:
           const EXTERNALS = ["@zcode/tui", "playwright-core", "koffi", "@napi-rs/keyring"];
 
           // 运行时可选、默认不随包分发的 external：
-          //   - playwright-core：仅 --browser-use=headless 时经 loadPlaywrightChromium() 懒加载，
-          //     源码注释明确「不能因外置依赖缺失而启动失败」。
           //   - react-devtools-core：仅为 @mbears/opentui-react 的开发调试 peer，tui/dist 零引用（已验证）。
-          // 若要保留 headless 浏览器能力，把 playwright-core 从这里移除即可（+11 MB）。
-          const PRUNE_EXTERNALS = new Set(["playwright-core", "react-devtools-core"]);
+          // 注意：playwright-core 必须随包分发，否则 --browser-use=headless 会因缺失外置依赖失败。
+          // 它只在本机已装 Chrome/Chromium/Edge 时可用；不打包浏览器内核。
+          const PRUNE_EXTERNALS = new Set(["react-devtools-core"]);
 
           // ---------- 遍历 external 传递闭包 ----------
           // 只跟随 dependencies（optional 里的平台变体由 supportedArchitectures 安装，
@@ -285,10 +294,11 @@ jobs:
           echo "== 无其他平台 koffi =="
           find "$stage/lib/node_modules/koffi/build/koffi" -mindepth 1 -maxdepth 1 -type d | grep -v darwin_x64 && { echo "多余平台"; exit 1; } || true
 
-          echo "== 已剔除的可选依赖（应为空） =="
-          for p in playwright-core react-devtools-core; do
-            if [ -e "$stage/lib/node_modules/$p" ]; then echo "未剔除: $p"; exit 1; else echo "已剔除: $p"; fi
-          done
+          echo "== 已剔除 react-devtools-core / 保留 playwright-core =="
+          if [ -e "$stage/lib/node_modules/react-devtools-core" ]; then echo "未剔除: react-devtools-core"; exit 1; else echo "已剔除: react-devtools-core"; fi
+          test -d "$stage/lib/node_modules/playwright-core" || { echo "missing playwright-core (headless 已恢复?)"; exit 1; }
+          echo "已保留: playwright-core"
+          node -e "const p=require('$stage/lib/node_modules/playwright-core/package.json');console.log('playwright-core 版本: '+p.version)"
 
           echo "== darwin-x64 二进制校验 =="
           dylib=$(find "$stage/lib/node_modules/@mbears/opentui-core-darwin-x64" -name "*.dylib" | head -1)
@@ -315,11 +325,11 @@ jobs:
               console.log("ERR " + t + ": " + e.code); bad++;
             }
           }
-          // 已剔除项应无法解析（证明裁剪生效）
-          for (const t of ["playwright-core", "react-devtools-core"]) {
-            try { req.resolve(t); console.log("WARN 仍可解析: " + t); }
-            catch { console.log("已剔除(不可解析): " + t); }
-          }
+          // react-devtools-core 已剔除，应无法解析；playwright-core 已恢复，应可解析
+          try { req.resolve("react-devtools-core"); console.log("WARN 仍可解析: react-devtools-core"); }
+          catch { console.log("已剔除(不可解析): react-devtools-core"); }
+          try { const p = req.resolve("playwright-core"); console.log("ok  playwright-core -> " + p.replace(process.cwd(), "")); }
+          catch (e) { console.log("ERR playwright-core: " + e.code); bad++; }
           if (bad) { console.log("CJS 依赖解析失败数: " + bad); process.exit(1); }
           console.log("CJS 依赖解析全部通过");
           JS
@@ -377,10 +387,11 @@ jobs:
             "./out/zcode-tui-${ver}-darwin-x64.sha256"
           )
           notes=$(cat <<EOF
-          由 zai-org/ZCode@${REF:-v4.0.0} 构建的单文件纯 CLI（方案 A，不含 Desktop/Web）。
-          自包含：zcode.cjs（已 minify）+ 裁剪后的 external 闭包（含 @zcode/tui、koffi、@napi-rs/keyring、darwin-x64 原生库）。
-          已裁剪：所有 sourcemap、koffi 其他平台二进制、playwright-core、react-devtools-core、workspace 包的源码/测试/文档。
-          不含 --browser-use=headless 能力（playwright-core 已移除）。
+          由 zai-org/ZCode@${REF:-82a618d} 构建的单文件纯 CLI（方案 A，不含 Desktop/Web）。
+          自包含：zcode.cjs（已 minify）+ 裁剪后的 external 闭包（含 @zcode/tui、playwright-core、koffi、@napi-rs/keyring、darwin-x64 原生库）。
+          已裁剪：所有 sourcemap、koffi 其他平台二进制、react-devtools-core、workspace 包的源码/测试/文档。
+          已恢复 --browser-use=headless（playwright-core 随包分发，依赖本机已装 Chrome/Chromium/Edge，不打包浏览器内核）。
+          仍不含：SSH 远程项目（CLI 无该入口，需完整包）、Browser Use 官方插件。
           EOF
           )
           if gh release view "$tag" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
