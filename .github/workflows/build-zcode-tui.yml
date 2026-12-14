@@ -297,6 +297,38 @@ jobs:
           echo "已保留: playwright-core"
           node -e "const p=require('$stage/lib/node_modules/playwright-core/package.json');console.log('playwright-core 版本: '+p.version)"
 
+          echo "== playwright-core 完整性校验（exports 白名单 + bin） =="
+          ( cd "$stage/lib" && node - <<'JS'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const root = path.join(process.cwd(), "node_modules/playwright-core");
+          const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+          let bad = 0;
+          const check = (label, p) => {
+            const ok = fs.existsSync(path.join(root, p));
+            console.log((ok ? "ok   " : "MISS ") + label + " -> " + p);
+            if (!ok) bad++;
+          };
+          const exp = pkg.exports || {};
+          for (const [sub, tgt] of Object.entries(exp)) {
+            const v = typeof tgt === "string" ? tgt
+              : tgt.require || tgt.import || tgt.default || (tgt.node && (tgt.node.require || tgt.node.import));
+            if (v) check("exports[" + sub + "]", v);
+          }
+          if (pkg.main) check("main", pkg.main);
+          if (pkg.types) check("types", pkg.types);
+          const bin = pkg.bin;
+          if (typeof bin === "string") check("bin", bin);
+          else if (bin) for (const [k, v] of Object.entries(bin)) check("bin[" + k + "]", v);
+          // 运行时目录存在性
+          check("lib/", "lib");
+          check("lib/server/", "lib/server");
+          check("lib/utils/", "lib/utils");
+          if (bad) { console.log("playwright-core 缺失项: " + bad); process.exit(1); }
+          console.log("playwright-core 结构完整");
+          JS
+          )
+
           echo "== darwin-x64 二进制校验 =="
           dylib=$(find "$stage/lib/node_modules/@mbears/opentui-core-darwin-x64" -name "*.dylib" | head -1)
           test -n "$dylib" || { echo "missing opentui dylib"; exit 1; }
