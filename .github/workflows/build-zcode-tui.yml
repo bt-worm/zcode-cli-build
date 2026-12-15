@@ -334,6 +334,9 @@ jobs:
           du -sh "$stage"
           du -sh "$stage"/lib/node_modules/* 2>/dev/null | sort -h | tail -20
           du -sh "$stage"/lib/dist
+          echo "== 插件体积 =="
+          du -sh "$stage/lib/browser-use-plugin" "$stage/lib/node-repl-host" 2>/dev/null || true
+          du -sh "$stage/lib/browser-use-plugin"/* "$stage/lib/node-repl-host"/* 2>/dev/null | sort -h || true
 
           echo "== 必需文件 =="
           test -f "$stage/lib/dist/zcode.cjs" || { echo "missing zcode.cjs"; exit 1; }
