@@ -75,6 +75,21 @@ jobs:
           ls -la apps/zcode-cli/packages/cli/dist/
           node apps/zcode-cli/packages/cli/dist/zcode.cjs --version
 
+      - name: 构建官方 Browser Use 插件（方案 2）
+        working-directory: zcode-src
+        run: |
+          set -euo pipefail
+          # @zcode/cli 的依赖不含这两个插件，需单独构建：
+          #   @zcode/node-repl-host（node_repl MCP 宿主，esbuild -> dist/mcp/server.js + dist/build-identity.json）
+          #   @zcode/browser-use-plugin（browser-client，esbuild -> scripts/browser-client.mjs）
+          # "..." 后缀会按依赖顺序连带构建 @zcode/node-repl-host。
+          pnpm --filter "@zcode/browser-use-plugin..." build
+          echo "== node-repl-host dist =="
+          ls -la apps/zcode-cli/packages/node-repl-host/dist/mcp/ 2>/dev/null || true
+          ls -la apps/zcode-cli/packages/node-repl-host/dist/build-identity.json 2>/dev/null || true
+          echo "== browser-use-plugin scripts =="
+          ls -la apps/zcode-cli/packages/browser-use-plugin/scripts/ || true
+
       - name: 压缩重建 zcode.cjs（无 sourcemap）
         working-directory: zcode-src
         run: |
@@ -243,6 +258,48 @@ jobs:
             console.log("== tui/dist 引用探测: " + JSON.stringify(hits) + " ==");
           }
 
+          // ---------- 官方 Browser Use 插件资产（方案 2）----------
+          // 非 SEA 单文件 CLI 走 filesystem seed 路径：bootstrap 用 candidateBaseDirs()
+          // = [entrypointDir()=lib/dist, runtimeDir()=lib/dist, cwd] 拼 rootCandidates：
+          //   ../browser-use-plugin  -> lib/browser-use-plugin
+          //   ../node-repl-host      -> lib/node-repl-host
+          // 仅复制 requiredSeedPaths 涉及的资产与 browser-use 的 client bundle。
+          const pluginSrcRoot = path.join(root, "apps/zcode-cli/packages");
+          const pluginTargets = [
+            {
+              name: "browser-use-plugin",
+              version: "0.5.3",
+              files: [
+                ".zcode-plugin/plugin.json",
+                "README.md",
+                "scripts/browser-client.mjs",
+                "docs",
+                "skills",
+              ],
+            },
+            {
+              name: "node-repl-host",
+              version: "0.7.2",
+              files: [
+                ".zcode-plugin/plugin.json",
+                "README.md",
+                "dist/mcp/server.js",
+                "dist/build-identity.json",
+              ],
+            },
+          ];
+          for (const plugin of pluginTargets) {
+            const srcDir = path.join(pluginSrcRoot, plugin.name);
+            const dstDir = path.join(libDir, plugin.name);
+            fs.rmSync(dstDir, { recursive: true, force: true });
+            for (const rel of plugin.files) {
+              const src = path.join(srcDir, rel);
+              if (!fs.existsSync(src)) { console.log(`WARN 插件资产缺失: ${plugin.name}/${rel}`); continue; }
+              fs.cpSync(src, path.join(dstDir, rel), { recursive: true, dereference: true });
+            }
+            console.log(`== 已复制插件 ${plugin.name} -> lib/${plugin.name} ==`);
+          }
+
           // ---------- CLI 产物 ----------
           fs.mkdirSync(libDir, { recursive: true });
           fs.cpSync(cliDist, path.join(libDir, "dist"), { recursive: true, filter: (s) => !s.endsWith(".map") });
@@ -328,6 +385,50 @@ jobs:
           console.log("playwright-core 结构完整");
           JS
           )
+
+          echo "== 官方 Browser Use 插件校验（方案 2：node-repl-host + browser-use-plugin） =="
+          ( cd "$stage/lib" && node - <<'JS'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const libDir = process.cwd();
+          const hostRoot = path.join(libDir, "node-repl-host");
+          const browserRoot = path.join(libDir, "browser-use-plugin");
+          let bad = 0;
+          const check = (root, rel) => {
+            const p = path.join(root, rel);
+            const ok = fs.existsSync(p);
+            console.log((ok ? "ok   " : "MISS ") + path.relative(libDir, p));
+            if (!ok) bad++;
+          };
+          const readPkg = (root) => JSON.parse(fs.readFileSync(path.join(root, ".zcode-plugin/plugin.json"), "utf8"));
+          const hostPkg = readPkg(hostRoot);
+          const browserPkg = readPkg(browserRoot);
+          if (hostPkg.name !== "node-repl-host" || hostPkg.version !== "0.7.2") { console.log("node-repl-host plugin.json 版本不匹配: " + hostPkg.name + "@" + hostPkg.version); bad++; }
+          if (browserPkg.name !== "browser-use" || browserPkg.version !== "0.5.3") { console.log("browser-use plugin.json 版本不匹配: " + browserPkg.name + "@" + browserPkg.version); bad++; }
+          console.log("node-repl-host: " + hostPkg.name + "@" + hostPkg.version);
+          console.log("browser-use: " + browserPkg.name + "@" + browserPkg.version);
+          // requiredSeedPaths（与 official-plugin-definitions.ts 保持一致）
+          for (const rel of ["dist/mcp/server.js", "dist/build-identity.json"]) check(hostRoot, rel);
+          for (const rel of [
+            "docs/api.json", "docs/documents.json", "docs/overview.md",
+            "docs/recording.md", "docs/workflow.md",
+            "scripts/browser-client.mjs",
+            "skills/control-browser/SKILL.md", "skills/web-gui-tester/SKILL.md",
+          ]) check(browserRoot, rel);
+          if (bad) { console.log("插件资产校验失败项: " + bad); process.exit(1); }
+          // 冒烟：node-repl-host 的 MCP server.js 语法
+          new (require("node:vm").Script)(
+            fs.readFileSync(path.join(hostRoot, "dist/mcp/server.js"), "utf8"),
+            { filename: "server.js" }
+          );
+          console.log("插件资产校验通过");
+          JS
+          )
+          echo "== 插件自冒烟：node-repl-host server.js 可 import（ESM） =="
+          node --input-type=module -e '
+            const m = await import(process.argv[1]);
+            console.log("node-repl-host bundle 可加载（导出键数: " + Object.keys(m).length + "）");
+          ' "$stage/lib/node-repl-host/dist/mcp/server.js" || echo "WARN node-repl-host bundle 加载失败（可能需运行时上下文）"
 
           echo "== darwin-x64 二进制校验 =="
           dylib=$(find "$stage/lib/node_modules/@mbears/opentui-core-darwin-x64" -name "*.dylib" | head -1)
@@ -420,7 +521,8 @@ jobs:
           自包含：zcode.cjs（已 minify）+ 裁剪后的 external 闭包（含 @zcode/tui、playwright-core、koffi、@napi-rs/keyring、darwin-x64 原生库）。
           已裁剪：所有 sourcemap、koffi 其他平台二进制、react-devtools-core、workspace 包的源码/测试/文档。
           已恢复 --browser-use=headless（playwright-core 随包分发，依赖本机已装 Chrome/Chromium/Edge，不打包浏览器内核）。
-          仍不含：SSH 远程项目（CLI 无该入口，需完整包）、Browser Use 官方插件。
+          已纳入官方 Browser Use 插件（方案 2）：lib/node-repl-host@0.7.2（node_repl MCP 宿主）+ lib/browser-use-plugin@0.5.3（skills/docs/browser-client）。
+          仍不含：SSH 远程项目（CLI 无该入口，需完整包）。
           EOF
           )
           if gh release view "$tag" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
