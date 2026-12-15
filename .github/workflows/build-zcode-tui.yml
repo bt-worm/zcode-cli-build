@@ -416,11 +416,17 @@ jobs:
             "skills/control-browser/SKILL.md", "skills/web-gui-tester/SKILL.md",
           ]) check(browserRoot, rel);
           if (bad) { console.log("插件资产校验失败项: " + bad); process.exit(1); }
-          // 冒烟：node-repl-host 的 MCP server.js 语法
-          new (require("node:vm").Script)(
-            fs.readFileSync(path.join(hostRoot, "dist/mcp/server.js"), "utf8"),
-            { filename: "server.js" }
-          );
+          // 语法检查：server.js 是 ESM，node:vm Script 不支持 import 语句，
+          // 复制为临时 .mjs 后交给 `node --check` 按 ESM 解析。
+          const tmpCheck = path.join(libDir, ".plugin-server.check.mjs");
+          fs.copyFileSync(path.join(hostRoot, "dist/mcp/server.js"), tmpCheck);
+          const { execFileSync } = require("node:child_process");
+          try {
+            execFileSync(process.execPath, ["--check", tmpCheck], { stdio: "pipe" });
+            console.log("node-repl-host server.js 语法检查通过（ESM）");
+          } finally {
+            fs.rmSync(tmpCheck, { force: true });
+          }
           console.log("插件资产校验通过");
           JS
           )
